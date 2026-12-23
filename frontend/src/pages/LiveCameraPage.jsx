@@ -1,0 +1,868 @@
+import {
+  AlertTriangle,
+  ArrowRight,
+  BellRing,
+  Camera,
+  CameraOff,
+  HardHat,
+  Monitor,
+  Play,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Square,
+  Users,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { AuthImage } from '../components/common/AuthImage';
+import { EmptyState } from '../components/common/EmptyState';
+import { ModelStatusBanner } from '../components/common/ModelStatusBanner';
+import { StatCard } from '../components/common/StatCard';
+import { StatusBadge } from '../components/common/StatusBadge';
+import { Toast } from '../components/common/Toast';
+import { useModelStatus } from '../hooks/useModelStatus';
+import { alertService } from '../services/alertService';
+import { extractApiError, formatDateTime } from '../services/api';
+import { detectionService } from '../services/detectionService';
+
+function generateSessionId() {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+    return crypto.randomUUID();
+  }
+  return `live_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** Compute rendered video rectangle inside an object-contain <video> element. */
+function getContainedVideoRect(videoEl) {
+  const elemW = videoEl.clientWidth;
+  const elemH = videoEl.clientHeight;
+  const vidW = videoEl.videoWidth;
+  const vidH = videoEl.videoHeight;
+  if (!elemW || !elemH || !vidW || !vidH) {
+    return { x: 0, y: 0, width: elemW, height: elemH };
+  }
+  const elemRatio = elemW / elemH;
+  const vidRatio = vidW / vidH;
+  let width = elemW;
+  let height = elemH;
+  let x = 0;
+  let y = 0;
+
+  if (vidRatio > elemRatio) {
+    height = elemW / vidRatio;
+    y = (elemH - height) / 2;
+  } else {
+    width = elemH * vidRatio;
+    x = (elemW - width) / 2;
+  }
+  return { x, y, width, height };
+}
+
+export function LiveCameraPage() {
+  const modelState = useModelStatus();
+  const modelConfiguredRef = useRef(false);
+  const videoRef = useRef(null);
+  const overlayCanvasRef = useRef(null);
+  const captureCanvasRef = useRef(null);
+  const streamRef = useRef(null);
+  const timerRef = useRef(null);
+  const inFlightRef = useRef(false);
+  const abortRef = useRef(null);
+  const activeRef = useRef(false);
+  const sessionIdRef = useRef('');
+
+  const [cameraActive, setCameraActive] = useState(false);
+  const [sourceMode, setSourceMode] = useState('webcam'); // 'webcam' | 'screen'
+  const [starting, setStarting] = useState(false);
+  const [devices, setDevices] = useState([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState('');
+  const [intervalMs, setIntervalMs] = useState(700);
+  const [error, setError] = useState('');
+  const [violations, setViolations] = useState([]);
+  const [violationsLoading, setViolationsLoading] = useState(false);
+  const [previewAlert, setPreviewAlert] = useState(null);
+  const [updatingId, setUpdatingId] = useState(null);
+  const [toast, setToast] = useState(null);
+  const [stats, setStats] = useState({
+    total_workers: 0,
+    helmet_count: 0,
+    no_helmet_count: 0,
+    compliance_percentage: 0,
+    violation_status: 'No Workers Detected',
+    warning_active: false,
+    warning_message: '',
+    cooldown_active: false,
+    cooldown_remaining_seconds: 0,
+    processing_ms: 0,
+    frames_sent: 0,
+    alerts_triggered: 0,
+  });
+
+  useEffect(() => {
+    modelConfiguredRef.current = Boolean(modelState.status?.model_configured);
+  }, [modelState.status?.model_configured]);
+
+  const refreshDevices = useCallback(async () => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+      setDevices([]);
+      return;
+    }
+    try {
+      const list = await navigator.mediaDevices.enumerateDevices();
+      const videoInputs = list.filter((d) => d.kind === 'videoinput');
+      setDevices(videoInputs);
+      if (videoInputs.length > 0) {
+        setSelectedDeviceId((prev) =>
+          videoInputs.some((d) => d.deviceId === prev) ? prev : videoInputs[0].deviceId
+        );
+      } else {
+        setSelectedDeviceId('');
+      }
+    } catch {
+      setDevices([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshDevices();
+    if (navigator.mediaDevices?.addEventListener) {
+      navigator.mediaDevices.addEventListener('devicechange', refreshDevices);
+      return () => navigator.mediaDevices.removeEventListener('devicechange', refreshDevices);
+    }
+    return undefined;
+  }, [refreshDevices]);
+
+  const loadViolations = useCallback(async () => {
+    setViolationsLoading(true);
+    try {
+      const res = await alertService.getAlerts({
+        detection_type: 'Live Camera',
+        page: 1,
+        page_size: 20,
+      });
+      setViolations(res.items || []);
+    } catch {
+      // Leave existing list intact on transient errors
+    } finally {
+      setViolationsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadViolations();
+  }, [loadViolations]);
+
+  const clearOverlay = useCallback(() => {
+    const canvas = overlayCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+  }, []);
+
+  const drawBoxes = useCallback((detections, videoEl) => {
+    const canvas = overlayCanvasRef.current;
+    if (!canvas || !videoEl) return;
+
+    const elemW = videoEl.clientWidth;
+    const elemH = videoEl.clientHeight;
+    if (elemW === 0 || elemH === 0) return;
+
+    canvas.width = elemW;
+    canvas.height = elemH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, elemW, elemH);
+
+    const rect = getContainedVideoRect(videoEl);
+
+    detections.forEach((det) => {
+      const x1 = rect.x + det.nx1 * rect.width;
+      const y1 = rect.y + det.ny1 * rect.height;
+      const x2 = rect.x + det.nx2 * rect.width;
+      const y2 = rect.y + det.ny2 * rect.height;
+      const boxW = x2 - x1;
+      const boxH = y2 - y1;
+      if (boxW <= 1 || boxH <= 1) return;
+
+      const isHelmet = det.label === 'Helmet';
+      const color = isHelmet ? '#22c55e' : '#ef4444';
+
+      // Crisp bounding box
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 3;
+      ctx.strokeRect(x1, y1, boxW, boxH);
+
+      // Filled pill label
+      const caption = `${det.label} ${(det.confidence * 100).toFixed(1)}%`;
+      ctx.font = 'bold 12px Inter, system-ui, sans-serif';
+      const textWidth = ctx.measureText(caption).width;
+      const pillW = textWidth + 12;
+      const pillH = 22;
+      const pillY = y1 - pillH >= rect.y ? y1 - pillH : y1;
+
+      ctx.fillStyle = color;
+      ctx.fillRect(x1, pillY, Math.min(pillW, elemW - x1), pillH);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(caption, x1 + 6, pillY + 15);
+    });
+  }, []);
+
+  const stopCamera = useCallback(() => {
+    activeRef.current = false;
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    inFlightRef.current = false;
+
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    clearOverlay();
+    setCameraActive(false);
+    setStarting(false);
+  }, [clearOverlay]);
+
+  useEffect(() => {
+    return () => {
+      stopCamera();
+    };
+  }, [stopCamera]);
+
+  const scheduleNextFrame = useCallback(
+    (delay) => {
+      if (!activeRef.current) return;
+      timerRef.current = setTimeout(() => {
+        runFrameCycle();
+      }, delay);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [intervalMs]
+  );
+
+  const runFrameCycle = useCallback(async () => {
+    if (!activeRef.current || inFlightRef.current) return;
+
+    // Preview-only mode when trained weights are not configured: never fake detections
+    if (!modelConfiguredRef.current) {
+      clearOverlay();
+      scheduleNextFrame(1000);
+      return;
+    }
+
+    const video = videoRef.current;
+    const captureCanvas = captureCanvasRef.current;
+    if (!video || !captureCanvas || video.readyState < 2 || video.videoWidth === 0) {
+      scheduleNextFrame(250);
+      return;
+    }
+
+    const maxWidth = 960;
+    const scale = video.videoWidth > maxWidth ? maxWidth / video.videoWidth : 1;
+    captureCanvas.width = Math.round(video.videoWidth * scale);
+    captureCanvas.height = Math.round(video.videoHeight * scale);
+    const ctx = captureCanvas.getContext('2d');
+    if (!ctx) {
+      scheduleNextFrame(intervalMs);
+      return;
+    }
+    ctx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
+
+    const blob = await new Promise((resolve) =>
+      captureCanvas.toBlob(resolve, 'image/jpeg', 0.78)
+    );
+    if (!blob || !activeRef.current) {
+      scheduleNextFrame(intervalMs);
+      return;
+    }
+
+    inFlightRef.current = true;
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    try {
+      const data = await detectionService.detectLiveFrame(
+        blob,
+        sessionIdRef.current,
+        controller.signal
+      );
+      if (!activeRef.current) return;
+
+      drawBoxes(data.detections || [], video);
+      if (data.alert_created) {
+        window.dispatchEvent(new Event('shdms:alerts-updated'));
+        loadViolations();
+        setToast({
+          type: 'error',
+          message: `No-Helmet violation captured and stored (Alert #${data.alert?.id}).`,
+        });
+      }
+      setError('');
+      setStats((prev) => ({
+        total_workers: data.total_workers,
+        helmet_count: data.helmet_count,
+        no_helmet_count: data.no_helmet_count,
+        compliance_percentage: data.compliance_percentage,
+        violation_status: data.violation_status,
+        warning_active: data.warning_active,
+        warning_message: data.warning_message || '',
+        cooldown_active: data.cooldown_active,
+        cooldown_remaining_seconds: data.cooldown_remaining_seconds || 0,
+        processing_ms: data.processing_ms || 0,
+        frames_sent: prev.frames_sent + 1,
+        alerts_triggered: prev.alerts_triggered + (data.alert_created ? 1 : 0),
+      }));
+    } catch (err) {
+      if (err?.name !== 'CanceledError' && err?.code !== 'ERR_CANCELED') {
+        const msg = extractApiError(err, 'Live frame processing error.');
+        setError(msg);
+        if (err?.response?.status === 503) {
+          modelConfiguredRef.current = false;
+          modelState.refresh();
+        }
+      }
+    } finally {
+      inFlightRef.current = false;
+      abortRef.current = null;
+      if (activeRef.current) {
+        scheduleNextFrame(intervalMs);
+      }
+    }
+  }, [clearOverlay, drawBoxes, intervalMs, loadViolations, modelState, scheduleNextFrame]);
+
+  const attachAndStartStream = useCallback(
+    async (stream, mode) => {
+      streamRef.current = stream;
+      sessionIdRef.current = generateSessionId();
+      setSourceMode(mode);
+
+      // Stop gracefully if user hits browser's "Stop sharing" button
+      stream.getVideoTracks().forEach((track) => {
+        track.addEventListener('ended', () => {
+          if (activeRef.current) stopCamera();
+        });
+      });
+
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play();
+      }
+
+      setStats({
+        total_workers: 0,
+        helmet_count: 0,
+        no_helmet_count: 0,
+        compliance_percentage: 0,
+        violation_status: 'No Workers Detected',
+        warning_active: false,
+        warning_message: '',
+        cooldown_active: false,
+        cooldown_remaining_seconds: 0,
+        processing_ms: 0,
+        frames_sent: 0,
+        alerts_triggered: 0,
+      });
+
+      activeRef.current = true;
+      setCameraActive(true);
+      if (mode === 'webcam') {
+        refreshDevices();
+      }
+      scheduleNextFrame(300);
+    },
+    [refreshDevices, scheduleNextFrame, stopCamera]
+  );
+
+  const startCamera = async () => {
+    setError('');
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setError(
+        'Webcam API is unavailable in this browser or context. Use http://localhost:5173 or HTTPS in a modern browser.'
+      );
+      return;
+    }
+
+    setStarting(true);
+    try {
+      const candidates = [];
+      if (selectedDeviceId) {
+        candidates.push({
+          video: { deviceId: { exact: selectedDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } },
+          audio: false,
+        });
+      }
+      candidates.push({
+        video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+      candidates.push({ video: true, audio: false });
+
+      let stream = null;
+      let lastErr = null;
+      for (const constraints of candidates) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia(constraints);
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (err?.name !== 'OverconstrainedError' && err?.name !== 'NotFoundError') {
+            throw err;
+          }
+        }
+      }
+      if (!stream) {
+        throw lastErr || new Error('No accessible camera found.');
+      }
+
+      await attachAndStartStream(stream, 'webcam');
+    } catch (err) {
+      if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
+        setError(
+          'Camera permission was denied. Click the camera icon in your browser address bar and allow access, then click Start Camera again.'
+        );
+      } else if (err?.name === 'NotFoundError' || err?.name === 'DevicesNotFoundError') {
+        setError(
+          'No active webcam was found. In Windows, open Device Manager -> Cameras and right-click your camera (e.g., HP TrueVision HD Camera) -> Enable device, or check your laptop camera switch/shutter. You can also plug in a USB webcam or click "Start Screen Feed" to test live detection on any video/image on screen.'
+        );
+      } else if (err?.name === 'NotReadableError') {
+        setError('Camera is currently in use by another application.');
+      } else {
+        setError(`Could not access webcam: ${err?.message || 'Unknown error'}`);
+      }
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const startScreenFeed = async () => {
+    setError('');
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+      setError('Screen capture is not supported in this browser.');
+      return;
+    }
+
+    setStarting(true);
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: false,
+      });
+      await attachAndStartStream(stream, 'screen');
+    } catch (err) {
+      if (err?.name !== 'NotAllowedError' && err?.name !== 'AbortError') {
+        setError(`Could not start screen feed: ${err?.message || 'Unknown error'}`);
+      }
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const handleAlertStatusChange = async (alertId, newStatus) => {
+    setUpdatingId(alertId);
+    try {
+      await alertService.updateStatus(alertId, newStatus);
+      window.dispatchEvent(new Event('shdms:alerts-updated'));
+      await loadViolations();
+      if (previewAlert?.id === alertId) {
+        setPreviewAlert((prev) => (prev ? { ...prev, alert_status: newStatus } : null));
+      }
+      setToast({ type: 'success', message: `Alert #${alertId} marked as ${newStatus}.` });
+    } catch (err) {
+      setToast({ type: 'error', message: extractApiError(err, 'Failed to update status.') });
+    } finally {
+      setUpdatingId(null);
+    }
+  };
+
+  const isModelReady = Boolean(modelState.status?.model_configured);
+
+  return (
+    <div className="space-y-6">
+      <ModelStatusBanner
+        status={modelState.status}
+        loading={modelState.loading}
+        onRefresh={modelState.refresh}
+      />
+
+      {stats.warning_active && cameraActive && (
+        <div className="rounded-xl border-2 border-red-500 bg-red-600 text-white px-5 py-4 shadow-lg flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <ShieldAlert className="h-7 w-7 shrink-0" />
+            <div>
+              <p className="text-sm sm:text-base font-extrabold tracking-tight">
+                {stats.warning_message || 'WARNING: Worker detected without a safety helmet.'}
+              </p>
+              <p className="text-xs text-red-100 mt-0.5">
+                {stats.cooldown_active
+                  ? `Stored in violations list • Alert cooldown active (${stats.cooldown_remaining_seconds}s remaining to prevent duplicate rows).`
+                  : 'Violation alert captured and stored in the No-Helmet Violations List below.'}
+              </p>
+            </div>
+          </div>
+          <span className="px-3 py-1 rounded-full bg-white/20 text-xs font-bold">
+            {stats.no_helmet_count} No Helmet
+          </span>
+        </div>
+      )}
+
+      {/* Controls */}
+      <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={startCamera}
+            disabled={cameraActive || starting}
+            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:text-slate-500 text-white text-sm font-bold shadow-sm transition-colors cursor-pointer disabled:cursor-not-allowed"
+          >
+            <Play className="h-4 w-4" />
+            {starting ? 'Starting...' : 'Start Camera'}
+          </button>
+
+          <button
+            type="button"
+            onClick={startScreenFeed}
+            disabled={cameraActive || starting}
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 disabled:text-slate-500 text-white text-sm font-semibold shadow-sm transition-colors cursor-pointer disabled:cursor-not-allowed"
+            title="Capture a browser tab or window for live YOLOv8 detection without a webcam"
+          >
+            <Monitor className="h-4 w-4" />
+            Start Screen Feed
+          </button>
+
+          <button
+            type="button"
+            onClick={stopCamera}
+            disabled={!cameraActive}
+            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-red-600 hover:bg-red-700 disabled:bg-slate-200 disabled:text-slate-400 text-white text-sm font-bold shadow-sm transition-colors cursor-pointer disabled:cursor-not-allowed"
+          >
+            <Square className="h-4 w-4" />
+            {sourceMode === 'screen' ? 'Stop Feed' : 'Stop Camera'}
+          </button>
+
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold border ${
+              cameraActive
+                ? isModelReady
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  : 'bg-amber-50 text-amber-800 border-amber-200'
+                : 'bg-slate-100 text-slate-600 border-slate-200'
+            }`}
+          >
+            <span
+              className={`h-2 w-2 rounded-full ${
+                cameraActive
+                  ? isModelReady
+                    ? 'bg-emerald-500 animate-ping'
+                    : 'bg-amber-500'
+                  : 'bg-slate-400'
+              }`}
+            />
+            {cameraActive
+              ? isModelReady
+                ? sourceMode === 'screen'
+                  ? 'Live Screen Detection Active'
+                  : 'Live AI Detection Active'
+                : 'Preview Only (Model Missing)'
+              : 'Camera Stopped'}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-1.5">
+            <select
+              aria-label="Select camera device"
+              value={selectedDeviceId}
+              onChange={(e) => setSelectedDeviceId(e.target.value)}
+              disabled={cameraActive}
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 focus:outline-none focus:ring-2 focus:ring-orange-500 max-w-[200px]"
+            >
+              {devices.length === 0 ? (
+                <option value="">No camera detected</option>
+              ) : (
+                devices.map((dev, idx) => (
+                  <option key={dev.deviceId || idx} value={dev.deviceId}>
+                    {dev.label || `Camera ${idx + 1}`}
+                  </option>
+                ))
+              )}
+            </select>
+            <button
+              type="button"
+              onClick={refreshDevices}
+              disabled={cameraActive}
+              className="p-1.5 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-600 cursor-pointer disabled:opacity-40"
+              title="Rescan cameras"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <label htmlFor="live-interval" className="text-xs font-semibold text-slate-600">
+              Interval:
+            </label>
+            <select
+              id="live-interval"
+              value={intervalMs}
+              onChange={(e) => setIntervalMs(Number(e.target.value))}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-orange-500"
+            >
+              <option value={500}>500 ms (Faster)</option>
+              <option value={700}>700 ms (Balanced)</option>
+              <option value={1000}>1000 ms (Low CPU)</option>
+              <option value={1500}>1500 ms (Minimal load)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      {error && (
+        <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 flex items-start gap-2.5 text-sm text-red-800">
+          <AlertTriangle className="h-5 w-5 text-red-600 shrink-0 mt-0.5" />
+          <span>{error}</span>
+        </div>
+      )}
+
+      {/* Live Video + Stats */}
+      <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+        <div className="xl:col-span-2 bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+              <Camera className="h-4 w-4 text-orange-500" />
+              Live Camera Stream
+            </h2>
+            <StatusBadge value={stats.violation_status} />
+          </div>
+
+          <div className="relative bg-slate-950 rounded-xl overflow-hidden aspect-video flex items-center justify-center">
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              className={`w-full h-full object-contain ${cameraActive ? 'block' : 'hidden'}`}
+            />
+            <canvas
+              ref={overlayCanvasRef}
+              className="pointer-events-none absolute inset-0 w-full h-full"
+            />
+            {!cameraActive && (
+              <div className="flex flex-col items-center justify-center text-slate-400 px-6 text-center gap-3">
+                <CameraOff className="h-12 w-12 text-slate-600" />
+                <div>
+                  <p className="text-sm font-semibold text-slate-200">Webcam Inactive</p>
+                  <p className="text-xs text-slate-400 mt-1 max-w-sm">
+                    Click <strong className="text-white">&ldquo;Start Camera&rdquo;</strong> above
+                    and allow browser camera permission to activate live detection.
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
+          <canvas ref={captureCanvasRef} className="hidden" />
+          <div className="mt-3 flex flex-wrap items-center justify-between text-xs text-slate-500 gap-2">
+            <div className="flex items-center gap-4">
+              <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700">
+                <span className="h-3 w-3 rounded-sm bg-emerald-500" /> Helmet (Green Box)
+              </span>
+              <span className="inline-flex items-center gap-1.5 font-medium text-red-700">
+                <span className="h-3 w-3 rounded-sm bg-red-500" /> No Helmet (Red Box)
+              </span>
+            </div>
+            <span>
+              Frames analyzed: {stats.frames_sent} • Inference: {stats.processing_ms} ms
+            </span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-1 gap-4 content-start">
+          <StatCard
+            title="Workers In Frame"
+            value={stats.total_workers}
+            subtitle="Live current frame count"
+            icon={Users}
+            accent="navy"
+          />
+          <StatCard
+            title="Helmet Count"
+            value={stats.helmet_count}
+            subtitle="Green bounding boxes"
+            icon={HardHat}
+            accent="green"
+          />
+          <StatCard
+            title="No-Helmet Count"
+            value={stats.no_helmet_count}
+            subtitle={`${stats.alerts_triggered} violation(s) saved this session`}
+            icon={ShieldAlert}
+            accent="red"
+          />
+          <StatCard
+            title="Frame Compliance"
+            value={`${Number(stats.compliance_percentage).toFixed(1)}%`}
+            subtitle={
+              stats.cooldown_active
+                ? `Cooldown: ${stats.cooldown_remaining_seconds}s remaining`
+                : 'Auto-logging ready'
+            }
+            icon={ShieldCheck}
+            accent={stats.no_helmet_count > 0 ? 'amber' : 'green'}
+          />
+        </div>
+      </div>
+
+      {/* Stored No-Helmet Violations List (Live Camera DB Records) */}
+      <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+              <BellRing className="h-4 w-4 text-red-600" />
+              Stored No-Helmet Violations List (Live Camera)
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Whenever a worker is detected without a helmet, a snapshot and record are saved
+              automatically to the database (with cooldown to avoid frame duplicates).
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={loadViolations}
+              disabled={violationsLoading}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${violationsLoading ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+            <Link
+              to="/alerts"
+              className="inline-flex items-center gap-1 text-xs font-semibold text-orange-600 hover:text-orange-700 px-2"
+            >
+              All Alerts <ArrowRight className="h-3.5 w-3.5" />
+            </Link>
+          </div>
+        </div>
+
+        {violations.length === 0 ? (
+          <EmptyState
+            icon={ShieldCheck}
+            title="No live camera violations stored yet"
+            description="Start the camera. Any worker detected without a safety helmet (red box) will be logged here with a captured snapshot and timestamp."
+          />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm text-left">
+              <thead className="bg-slate-50 text-xs uppercase tracking-wider text-slate-500 border-b border-slate-200">
+                <tr>
+                  <th className="px-4 py-3 font-semibold">Alert ID</th>
+                  <th className="px-4 py-3 font-semibold">Snapshot</th>
+                  <th className="px-4 py-3 font-semibold">Date & Time</th>
+                  <th className="px-4 py-3 font-semibold">Message</th>
+                  <th className="px-4 py-3 font-semibold">No-Helmet</th>
+                  <th className="px-4 py-3 font-semibold">Status</th>
+                  <th className="px-4 py-3 font-semibold">Update</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {violations.map((alert) => {
+                  const dt = formatDateTime(alert.created_at);
+                  return (
+                    <tr key={alert.id} className="hover:bg-slate-50 transition-colors">
+                      <td className="px-4 py-3 font-bold text-slate-900 whitespace-nowrap">
+                        #{alert.id}
+                      </td>
+                      <td className="px-4 py-3">
+                        <button
+                          type="button"
+                          onClick={() => setPreviewAlert(alert)}
+                          className="h-12 w-20 rounded-lg overflow-hidden border border-slate-200 hover:ring-2 hover:ring-orange-500 cursor-pointer block"
+                          title="Click to enlarge snapshot"
+                        >
+                          <AuthImage
+                            src={alert.captured_image_url}
+                            alt={`Live violation #${alert.id}`}
+                            className="h-full w-full object-cover"
+                            fallbackText="N/A"
+                          />
+                        </button>
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
+                        <div className="font-medium text-slate-800">{dt.date}</div>
+                        <div className="text-slate-400">{dt.time}</div>
+                      </td>
+                      <td className="px-4 py-3 text-xs font-medium text-red-700 max-w-xs truncate">
+                        {alert.alert_message}
+                      </td>
+                      <td className="px-4 py-3 font-bold text-red-700">{alert.no_helmet_count}</td>
+                      <td className="px-4 py-3">
+                        <StatusBadge value={alert.alert_status} />
+                      </td>
+                      <td className="px-4 py-3">
+                        <select
+                          aria-label={`Update status for live alert ${alert.id}`}
+                          value={alert.alert_status}
+                          disabled={updatingId === alert.id}
+                          onChange={(e) => handleAlertStatusChange(alert.id, e.target.value)}
+                          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-orange-500"
+                        >
+                          <option value="Pending">Pending</option>
+                          <option value="Reviewed">Reviewed</option>
+                          <option value="Resolved">Resolved</option>
+                        </select>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Snapshot Modal */}
+      {previewAlert && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  Live Violation Alert #{previewAlert.id}
+                </h3>
+                <p className="text-xs text-red-700 font-medium">{previewAlert.alert_message}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewAlert(null)}
+                className="text-slate-400 hover:text-slate-700 p-1 rounded-lg cursor-pointer"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="p-6">
+              <div className="rounded-xl overflow-hidden border border-slate-200 bg-slate-950 aspect-video flex items-center justify-center">
+                <AuthImage
+                  src={previewAlert.captured_image_url}
+                  alt={`Snapshot for alert ${previewAlert.id}`}
+                  className="max-h-full max-w-full object-contain"
+                  fallbackText="No snapshot available"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <Toast message={toast?.message} type={toast?.type} onClose={() => setToast(null)} />
+    </div>
+  );
+}

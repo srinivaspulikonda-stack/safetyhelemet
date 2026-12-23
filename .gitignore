@@ -1,0 +1,43 @@
+# Dependencies
+node_modules/
+frontend/dist/
+frontend/.vite/
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Environment variables & secrets
+.env
+backend/.env
+frontend/.env
+*.local
+
+# Databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Uploaded & processed media
+backend/uploads/*
+!backend/uploads/.gitkeep
+backend/processed/*
+!backend/processed/.gitkeep
+
+# Trained model weights (keep out of git if large; place locally in backend/models/best.pt)
+backend/models/*.pt
+!backend/models/.gitkeep
+!backend/models/README_MODEL.md
+backend/.ultralytics/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+.pytest_cache/
+.coverage
+htmlcov/

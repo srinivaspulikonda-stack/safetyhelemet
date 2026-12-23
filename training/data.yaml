@@ -1,0 +1,12 @@
+# YOLOv8 Safety Helmet Detection Dataset Configuration
+# Update `path` to your extracted dataset location in Google Colab or locally.
+
+path: /content/dataset/safety-helmet
+train: images/train
+val: images/val
+test: images/test
+
+nc: 2
+names:
+  0: Helmet
+  1: No Helmet
