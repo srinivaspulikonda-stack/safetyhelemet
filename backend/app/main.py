@@ -6,7 +6,7 @@ import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import alerts, auth, dashboard, detection, files, reports
+from app.api import alerts, auth, dashboard, detection, files, reports, vehicles
 from app.core.config import get_settings
 from app.services.storage import ensure_storage_dirs
 
@@ -54,6 +54,7 @@ def create_app() -> FastAPI:
     app.include_router(detection.router, prefix=prefix)
     app.include_router(alerts.router, prefix=prefix)
     app.include_router(reports.router, prefix=prefix)
+    app.include_router(vehicles.router, prefix=prefix)
     app.include_router(files.router, prefix=prefix)
 
     @app.get(f"{prefix}/health", tags=["Health"])

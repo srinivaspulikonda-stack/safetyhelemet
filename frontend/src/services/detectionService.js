@@ -48,4 +48,12 @@ export const detectionService = {
     const { data } = await api.delete(`/detection/history/${id}`);
     return data;
   },
+  async bulkDeleteHistory(ids) {
+    const { data } = await api.post('/detection/history/bulk-delete', { ids });
+    return data;
+  },
+  async clearHistory(params) {
+    const { data } = await api.delete('/detection/history', { params });
+    return data;
+  },
 };

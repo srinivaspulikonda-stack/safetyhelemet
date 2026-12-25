@@ -4,6 +4,9 @@ from typing import Dict, List, Optional
 from pydantic import BaseModel, Field
 
 
+from app.schemas.vehicle import VehicleCaptureResponse
+
+
 class ModelStatusResponse(BaseModel):
     model_configured: bool
     model_path: str
@@ -15,6 +18,9 @@ class ModelStatusResponse(BaseModel):
     load_error: Optional[str] = None
     message: str
     instructions: List[str] = Field(default_factory=list)
+    vehicle_model_configured: bool = False
+    vehicle_model_path: str = "backend/models/yolov8n.pt"
+    vehicle_classes: List[str] = Field(default_factory=list)
 
 
 class BoundingBoxDetection(BaseModel):
@@ -54,6 +60,9 @@ class ImageDetectionResponse(BaseModel):
     processed_image_url: str
     processed_filename: str
     detections: List[BoundingBoxDetection]
+    vehicle_count: int = 0
+    vehicle_detections: List[BoundingBoxDetection] = Field(default_factory=list)
+    captured_vehicles: List[VehicleCaptureResponse] = Field(default_factory=list)
     alert: Optional[AlertSummary] = None
     created_at: datetime
 
@@ -83,6 +92,9 @@ class VideoDetectionResponse(BaseModel):
     processed_filename: str
     alerts_created: int
     alerts: List[AlertSummary]
+    vehicles_captured: int = 0
+    vehicle_frame_detections: int = 0
+    captured_vehicles: List[VehicleCaptureResponse] = Field(default_factory=list)
     created_at: datetime
 
 
@@ -95,6 +107,10 @@ class LiveDetectionResponse(BaseModel):
     compliance_percentage: float
     violation_status: str
     detections: List[BoundingBoxDetection]
+    vehicle_count: int = 0
+    vehicle_detections: List[BoundingBoxDetection] = Field(default_factory=list)
+    vehicle_captured: bool = False
+    captured_vehicles: List[VehicleCaptureResponse] = Field(default_factory=list)
     warning_active: bool
     warning_message: Optional[str] = None
     record_saved: bool
@@ -139,3 +155,12 @@ class PaginatedHistoryResponse(BaseModel):
 class DeleteRecordResponse(BaseModel):
     message: str
     deleted_id: int
+
+
+class BulkDeleteRequest(BaseModel):
+    ids: List[int] = Field(..., min_length=1, max_length=500)
+
+
+class BulkDeleteResponse(BaseModel):
+    message: str
+    deleted_count: int

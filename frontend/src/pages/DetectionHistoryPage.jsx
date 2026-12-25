@@ -18,6 +18,7 @@ import { StatusBadge } from '../components/common/StatusBadge';
 import { Toast } from '../components/common/Toast';
 import { downloadProtectedFile, extractApiError, formatDateTime } from '../services/api';
 import { detectionService } from '../services/detectionService';
+import { reportService } from '../services/reportService';
 
 export function DetectionHistoryPage() {
   const [data, setData] = useState({ items: [], total: 0, page: 1, total_pages: 1 });
@@ -31,6 +32,9 @@ export function DetectionHistoryPage() {
   const [detail, setDetail] = useState(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState(null);
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [bulkModal, setBulkModal] = useState(null); // null | 'selected' | 'all'
+  const [exporting, setExporting] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState('');
   const [toast, setToast] = useState(null);
@@ -49,6 +53,7 @@ export function DetectionHistoryPage() {
         page_size: 15,
       });
       setData(res);
+      setSelectedIds([]);
     } catch (err) {
       setError(extractApiError(err, 'Failed to fetch detection history.'));
     } finally {
@@ -76,20 +81,75 @@ export function DetectionHistoryPage() {
   };
 
   const confirmDelete = async () => {
-    if (!deleteTarget) return;
     setDeleting(true);
     try {
-      await detectionService.deleteHistoryRecord(deleteTarget.id);
-      setToast({ type: 'success', message: `Detection record #${deleteTarget.id} deleted.` });
-      setDeleteTarget(null);
-      if (detail?.id === deleteTarget.id) setDetail(null);
+      if (bulkModal === 'selected') {
+        const res = await detectionService.bulkDeleteHistory(selectedIds);
+        setToast({ type: 'success', message: res.message || 'Selected records deleted.' });
+        setBulkModal(null);
+        setSelectedIds([]);
+        if (detail && selectedIds.includes(detail.id)) setDetail(null);
+      } else if (bulkModal === 'all') {
+        const res = await detectionService.clearHistory({
+          detection_type: sourceFilter !== 'All' ? sourceFilter : undefined,
+          violation_status: statusFilter !== 'All' ? statusFilter : undefined,
+          start_date: startDate || undefined,
+          end_date: endDate || undefined,
+        });
+        setToast({ type: 'success', message: res.message || 'Matching records deleted.' });
+        setBulkModal(null);
+        setSelectedIds([]);
+        setDetail(null);
+        setPage(1);
+      } else if (deleteTarget) {
+        await detectionService.deleteHistoryRecord(deleteTarget.id);
+        setToast({ type: 'success', message: `Detection record #${deleteTarget.id} deleted.` });
+        if (detail?.id === deleteTarget.id) setDetail(null);
+        setDeleteTarget(null);
+      }
       window.dispatchEvent(new Event('shdms:alerts-updated'));
       fetchHistory();
     } catch (err) {
-      setToast({ type: 'error', message: extractApiError(err, 'Failed to delete record.') });
+      setToast({ type: 'error', message: extractApiError(err, 'Failed to delete record(s).') });
     } finally {
       setDeleting(false);
     }
+  };
+
+  const handleExport = async (format) => {
+    setExporting(true);
+    try {
+      await reportService.exportReport(
+        {
+          start_date: startDate || undefined,
+          end_date: endDate || undefined,
+          detection_type: sourceFilter !== 'All' ? sourceFilter : undefined,
+        },
+        format
+      );
+      setToast({ type: 'success', message: `Detection history exported as ${format.toUpperCase()}.` });
+    } catch (err) {
+      setToast({ type: 'error', message: extractApiError(err, `Failed to export ${format.toUpperCase()}.`) });
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const pageIds = data.items.map((item) => item.id);
+  const allPageSelected = pageIds.length > 0 && pageIds.every((id) => selectedIds.includes(id));
+
+  const toggleSelectAll = () => {
+    if (allPageSelected) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(pageIds);
+    }
+  };
+
+  const toggleSelectOne = (id) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
   };
 
   const handleDownload = async (url, fallbackName) => {
@@ -180,6 +240,60 @@ export function DetectionHistoryPage() {
         </div>
       </div>
 
+      {/* Bulk Delete & Export Action Bar */}
+      <div className="bg-white rounded-xl border border-slate-200 px-4 py-3 shadow-sm flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-semibold text-slate-600">
+            {data.total} record(s)
+            {selectedIds.length > 0 && (
+              <span className="ml-2 text-orange-600">• {selectedIds.length} selected</span>
+            )}
+          </span>
+          {selectedIds.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setBulkModal('selected')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold cursor-pointer"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Delete Selected ({selectedIds.length})
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={data.total === 0}
+            onClick={() => setBulkModal('all')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-200 text-red-700 hover:bg-red-50 disabled:opacity-40 text-xs font-semibold cursor-pointer disabled:cursor-not-allowed"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            {sourceFilter !== 'All' || statusFilter !== 'All' || startDate || endDate
+              ? 'Delete Filtered'
+              : 'Clear All Data'}
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={exporting}
+            onClick={() => handleExport('csv')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Export CSV
+          </button>
+          <button
+            type="button"
+            disabled={exporting}
+            onClick={() => handleExport('json')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Export JSON
+          </button>
+        </div>
+      </div>
+
       {error && (
         <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 flex items-center gap-2">
           <AlertTriangle className="h-4 w-4 text-red-600 shrink-0" />
@@ -202,6 +316,15 @@ export function DetectionHistoryPage() {
             <table className="w-full text-sm text-left">
               <thead className="bg-slate-50 text-xs uppercase tracking-wider text-slate-500 border-b border-slate-200">
                 <tr>
+                  <th className="px-4 py-3 w-10">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all records on page"
+                      checked={allPageSelected}
+                      onChange={toggleSelectAll}
+                      className="rounded border-slate-300 text-orange-500 focus:ring-orange-500 cursor-pointer"
+                    />
+                  </th>
                   <th className="px-4 py-3 font-semibold">ID</th>
                   <th className="px-4 py-3 font-semibold">Date & Time</th>
                   <th className="px-4 py-3 font-semibold">Source</th>
@@ -218,6 +341,15 @@ export function DetectionHistoryPage() {
                   const dt = formatDateTime(rec.created_at);
                   return (
                     <tr key={rec.id} className="hover:bg-slate-50 transition-colors">
+                      <td className="px-4 py-3">
+                        <input
+                          type="checkbox"
+                          aria-label={`Select record ${rec.id}`}
+                          checked={selectedIds.includes(rec.id)}
+                          onChange={() => toggleSelectOne(rec.id)}
+                          className="rounded border-slate-300 text-orange-500 focus:ring-orange-500 cursor-pointer"
+                        />
+                      </td>
                       <td className="px-4 py-3 font-bold text-slate-900">#{rec.id}</td>
                       <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
                         <div className="font-medium text-slate-800">{dt.date}</div>
@@ -410,12 +542,27 @@ export function DetectionHistoryPage() {
       )}
 
       <ConfirmModal
-        open={Boolean(deleteTarget)}
-        title={`Delete Record #${deleteTarget?.id}?`}
-        message="This will permanently delete this detection record, any linked safety alerts, and stored media files from disk. This action cannot be undone."
+        open={Boolean(deleteTarget || bulkModal)}
+        title={
+          bulkModal === 'selected'
+            ? `Delete ${selectedIds.length} Selected Record(s)?`
+            : bulkModal === 'all'
+              ? 'Delete Matching Detection Data?'
+              : `Delete Record #${deleteTarget?.id}?`
+        }
+        message={
+          bulkModal === 'selected'
+            ? 'This will permanently delete the selected detection records, their linked safety alerts, and stored media files from disk.'
+            : bulkModal === 'all'
+              ? 'This will permanently delete all detection records matching your current filters (or all records if no filters are active), linked safety alerts, and stored media files from disk.'
+              : 'This will permanently delete this detection record, any linked safety alerts, and stored media files from disk. This action cannot be undone.'
+        }
         loading={deleting}
         onConfirm={confirmDelete}
-        onCancel={() => setDeleteTarget(null)}
+        onCancel={() => {
+          setDeleteTarget(null);
+          setBulkModal(null);
+        }}
       />
 
       <Toast message={toast?.message} type={toast?.type} onClose={() => setToast(null)} />

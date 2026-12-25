@@ -7,6 +7,7 @@ import { ImageDetectionPage } from './pages/ImageDetectionPage';
 import { LiveCameraPage } from './pages/LiveCameraPage';
 import { ReportsPage } from './pages/ReportsPage';
 import { SafetyAlertsPage } from './pages/SafetyAlertsPage';
+import { VehiclesPage } from './pages/VehiclesPage';
 import { VideoDetectionPage } from './pages/VideoDetectionPage';
 
 export function App() {
@@ -20,6 +21,7 @@ export function App() {
             <Route path="image-detection" element={<ImageDetectionPage />} />
             <Route path="video-detection" element={<VideoDetectionPage />} />
             <Route path="live-camera" element={<LiveCameraPage />} />
+            <Route path="vehicles" element={<VehiclesPage />} />
             <Route path="alerts" element={<SafetyAlertsPage />} />
             <Route path="history" element={<DetectionHistoryPage />} />
             <Route path="reports" element={<ReportsPage />} />

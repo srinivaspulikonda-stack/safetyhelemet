@@ -26,9 +26,19 @@ ALERT_MESSAGE = "WARNING: Worker detected without a safety helmet."
 LABEL_HELMET = "Helmet"
 LABEL_NO_HELMET = "No Helmet"
 
-# OpenCV BGR bounding box colors (Green for Helmet, Red for No Helmet)
+# OpenCV BGR bounding box colors (Green for Helmet, Red for No Helmet, Blue for Vehicle)
 COLOR_HELMET_BGR = (94, 197, 34)       # #22C55E
 COLOR_NO_HELMET_BGR = (68, 68, 239)    # #EF4444
+COLOR_VEHICLE_BGR = (246, 130, 59)     # #3B82F6
+
+# Standard COCO vehicle class IDs for YOLOv8n vehicle detection
+VEHICLE_COCO_CLASSES = {
+    1: "Bicycle",
+    2: "Car",
+    3: "Motorcycle",
+    5: "Bus",
+    7: "Truck",
+}
 
 ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 ALLOWED_IMAGE_MIME_TYPES = {"image/jpeg", "image/jpg", "image/png", "image/webp"}

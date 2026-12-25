@@ -22,11 +22,13 @@ from app.core.config import BACKEND_DIR, get_settings
 from app.core.constants import (
     COLOR_HELMET_BGR,
     COLOR_NO_HELMET_BGR,
+    COLOR_VEHICLE_BGR,
     DEFAULT_HELMET_ALIASES,
     DEFAULT_NO_HELMET_ALIASES,
     LABEL_HELMET,
     LABEL_NO_HELMET,
     MODEL_SETUP_INSTRUCTIONS,
+    VEHICLE_COCO_CLASSES,
 )
 
 logger = logging.getLogger(__name__)
@@ -113,8 +115,12 @@ def calculate_compliance(helmet_count: int, total_workers: int) -> float:
     return round((helmet_count / total_workers) * 100.0, 2)
 
 
-def draw_detections(frame: np.ndarray, detections: List[RawDetection]) -> np.ndarray:
-    """Draw crisp green (Helmet) and red (No Helmet) bounding boxes with label pills."""
+def draw_detections(
+    frame: np.ndarray,
+    detections: List[RawDetection],
+    vehicle_detections: Optional[List[RawDetection]] = None,
+) -> np.ndarray:
+    """Draw crisp green (Helmet), red (No Helmet), and blue (Vehicle) bounding boxes."""
     annotated = frame.copy()
     height, width = annotated.shape[:2]
     thickness = max(2, int(round(min(height, width) / 360)))
@@ -122,7 +128,14 @@ def draw_detections(frame: np.ndarray, detections: List[RawDetection]) -> np.nda
     font_thickness = max(1, thickness - 1)
     font = cv2.FONT_HERSHEY_SIMPLEX
 
+    combined: List[Tuple[RawDetection, Tuple[int, int, int]]] = []
+    for det in (vehicle_detections or []):
+        combined.append((det, COLOR_VEHICLE_BGR))
     for det in detections:
+        color = COLOR_HELMET_BGR if det.label == LABEL_HELMET else COLOR_NO_HELMET_BGR
+        combined.append((det, color))
+
+    for det, color in combined:
         x1 = max(0, min(width - 1, int(round(det.x1))))
         y1 = max(0, min(height - 1, int(round(det.y1))))
         x2 = max(0, min(width - 1, int(round(det.x2))))
@@ -130,7 +143,6 @@ def draw_detections(frame: np.ndarray, detections: List[RawDetection]) -> np.nda
         if x2 <= x1 or y2 <= y1:
             continue
 
-        color = COLOR_HELMET_BGR if det.label == LABEL_HELMET else COLOR_NO_HELMET_BGR
         cv2.rectangle(annotated, (x1, y1), (x2, y2), color, thickness)
 
         caption = f"{det.label} {det.confidence * 100:.1f}%"
@@ -152,6 +164,27 @@ def draw_detections(frame: np.ndarray, detections: List[RawDetection]) -> np.nda
         cv2.putText(annotated, caption, text_org, font, font_scale, (255, 255, 255), font_thickness, cv2.LINE_AA)
 
     return annotated
+
+
+def crop_vehicle_image(
+    frame: np.ndarray,
+    det: RawDetection,
+    pad_ratio: float = 0.08,
+) -> Optional[np.ndarray]:
+    """Crop a padded vehicle region from a BGR OpenCV frame."""
+    height, width = frame.shape[:2]
+    bw = max(1.0, det.x2 - det.x1)
+    bh = max(1.0, det.y2 - det.y1)
+    pad_x = bw * pad_ratio
+    pad_y = bh * pad_ratio
+
+    x1 = max(0, int(round(det.x1 - pad_x)))
+    y1 = max(0, int(round(det.y1 - pad_y)))
+    x2 = min(width, int(round(det.x2 + pad_x)))
+    y2 = min(height, int(round(det.y2 + pad_y)))
+    if x2 - x1 < 8 or y2 - y1 < 8:
+        return None
+    return frame[y1:y2, x1:x2].copy()
 
 
 def compute_iou(box_a: Tuple[float, float, float, float], box_b: Tuple[float, float, float, float]) -> float:
@@ -486,4 +519,120 @@ class HelmetDetector:
         return detections
 
 
+class VehicleDetector:
+    """Thread-safe lazy YOLOv8 COCO vehicle detector (Bicycle, Car, Motorcycle, Bus, Truck)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._model = None
+        self._model_mtime: Optional[float] = None
+        self._model_path: Optional[Path] = None
+        self._device: str = "cpu"
+        self._load_error: Optional[str] = None
+
+    def _detect_device(self) -> str:
+        try:
+            import torch
+
+            return "cuda" if torch.cuda.is_available() else "cpu"
+        except Exception:
+            return "cpu"
+
+    def _ensure_loaded(self) -> bool:
+        settings = get_settings()
+        target_path = settings.resolved_vehicle_model_path
+
+        with self._lock:
+            if not target_path.is_file():
+                self._model = None
+                self._model_mtime = None
+                self._model_path = target_path
+                self._load_error = None
+                return False
+
+            current_mtime = target_path.stat().st_mtime
+            if (
+                self._model is not None
+                and self._model_path == target_path
+                and self._model_mtime == current_mtime
+            ):
+                return True
+
+            try:
+                _ensure_ultralytics_config_dir()
+                from ultralytics import YOLO
+
+                self._device = self._detect_device()
+                self._model = YOLO(str(target_path))
+                self._model_mtime = current_mtime
+                self._model_path = target_path
+                self._load_error = None
+                logger.info("Loaded YOLOv8 vehicle model from %s on %s", target_path, self._device)
+                return True
+            except Exception as exc:
+                self._model = None
+                self._model_mtime = current_mtime
+                self._model_path = target_path
+                self._load_error = str(exc)
+                logger.exception("Failed to load vehicle weights at %s", target_path)
+                return False
+
+    def get_status(self) -> Dict[str, object]:
+        settings = get_settings()
+        configured = self._ensure_loaded()
+        return {
+            "vehicle_model_configured": configured,
+            "vehicle_model_path": settings.display_vehicle_model_path,
+            "vehicle_classes": list(VEHICLE_COCO_CLASSES.values()),
+            "vehicle_load_error": self._load_error,
+        }
+
+    def predict_frame(self, frame_bgr: np.ndarray) -> List[RawDetection]:
+        """Return detected vehicles in BGR frame (empty list when weights are absent)."""
+        if not self._ensure_loaded() or self._model is None:
+            return []
+
+        settings = get_settings()
+        target_cls_ids = list(VEHICLE_COCO_CLASSES.keys())
+        with self._lock:
+            results = self._model.predict(
+                source=frame_bgr,
+                conf=settings.vehicle_confidence_threshold,
+                iou=settings.iou_threshold,
+                classes=target_cls_ids,
+                device=self._device,
+                verbose=False,
+            )
+
+        detections: List[RawDetection] = []
+        if not results:
+            return detections
+        boxes = getattr(results[0], "boxes", None)
+        if boxes is None or len(boxes) == 0:
+            return detections
+
+        xyxy_arr = boxes.xyxy.cpu().numpy()
+        conf_arr = boxes.conf.cpu().numpy()
+        cls_arr = boxes.cls.cpu().numpy().astype(int)
+
+        for coords, conf, cls_id in zip(xyxy_arr, conf_arr, cls_arr):
+            label = VEHICLE_COCO_CLASSES.get(int(cls_id))
+            if not label:
+                continue
+            x1, y1, x2, y2 = (float(c) for c in coords)
+            detections.append(
+                RawDetection(
+                    label=label,
+                    raw_class=label.lower(),
+                    confidence=round(float(conf), 4),
+                    x1=x1,
+                    y1=y1,
+                    x2=x2,
+                    y2=y2,
+                )
+            )
+        return detections
+
+
 helmet_detector = HelmetDetector()
+vehicle_detector = VehicleDetector()

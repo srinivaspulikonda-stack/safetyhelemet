@@ -10,6 +10,8 @@ from app.api.deps import get_current_admin
 from app.database.connection import get_db
 from app.models.admin import Admin
 from app.schemas.detection import (
+    BulkDeleteRequest,
+    BulkDeleteResponse,
     DeleteRecordResponse,
     DetectionHistoryDetailResponse,
     ImageDetectionResponse,
@@ -19,14 +21,16 @@ from app.schemas.detection import (
     VideoDetectionResponse,
 )
 from app.services.detection_service import (
+    bulk_delete_detection_records,
     delete_detection_record,
+    delete_filtered_detection_records,
     get_detection_detail,
     list_detection_history,
     process_image_detection,
     process_live_frame,
     process_video_detection,
 )
-from app.services.detector import helmet_detector
+from app.services.detector import helmet_detector, vehicle_detector
 
 router = APIRouter(prefix="/detection", tags=["Detection"])
 
@@ -35,7 +39,14 @@ router = APIRouter(prefix="/detection", tags=["Detection"])
 def model_status(
     _admin: Admin = Depends(get_current_admin),
 ) -> ModelStatusResponse:
-    return ModelStatusResponse(**helmet_detector.get_status())
+    helmet_status = helmet_detector.get_status()
+    veh_status = vehicle_detector.get_status()
+    return ModelStatusResponse(
+        **helmet_status,
+        vehicle_model_configured=bool(veh_status["vehicle_model_configured"]),
+        vehicle_model_path=str(veh_status["vehicle_model_path"]),
+        vehicle_classes=list(veh_status["vehicle_classes"]),
+    )
 
 
 @router.post("/image", response_model=ImageDetectionResponse)
@@ -103,6 +114,41 @@ def get_history_item(
     _admin: Admin = Depends(get_current_admin),
 ) -> DetectionHistoryDetailResponse:
     return get_detection_detail(db, detection_id)
+
+
+@router.post("/history/bulk-delete", response_model=BulkDeleteResponse)
+def bulk_delete_history(
+    payload: BulkDeleteRequest,
+    db: Session = Depends(get_db),
+    _admin: Admin = Depends(get_current_admin),
+) -> BulkDeleteResponse:
+    deleted = bulk_delete_detection_records(db, payload.ids)
+    return BulkDeleteResponse(
+        message=f"Deleted {deleted} detection record(s).",
+        deleted_count=deleted,
+    )
+
+
+@router.delete("/history", response_model=BulkDeleteResponse)
+def clear_history(
+    detection_type: Optional[str] = Query(default=None),
+    violation_status: Optional[str] = Query(default=None),
+    start_date: Optional[date] = Query(default=None),
+    end_date: Optional[date] = Query(default=None),
+    db: Session = Depends(get_db),
+    _admin: Admin = Depends(get_current_admin),
+) -> BulkDeleteResponse:
+    deleted = delete_filtered_detection_records(
+        db,
+        detection_type=detection_type,
+        violation_status=violation_status,
+        start_date=start_date.isoformat() if start_date else None,
+        end_date=end_date.isoformat() if end_date else None,
+    )
+    return BulkDeleteResponse(
+        message=f"Deleted {deleted} detection record(s).",
+        deleted_count=deleted,
+    )
 
 
 @router.delete("/history/{detection_id}", response_model=DeleteRecordResponse)

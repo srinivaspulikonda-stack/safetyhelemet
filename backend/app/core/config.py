@@ -47,6 +47,13 @@ class Settings(BaseSettings):
     helmet_class_names: str = ""
     no_helmet_class_names: str = ""
 
+    # YOLOv8 Vehicle Detection Model (COCO pretrained yolov8n.pt)
+    vehicle_model_path: str = "models/yolov8n.pt"
+    vehicle_confidence_threshold: float = 0.35
+    vehicle_capture_cooldown_seconds: float = 15.0
+    video_max_vehicle_captures: int = 10
+    video_vehicle_cooldown_seconds: float = 4.0
+
     # Upload limits (MB)
     max_image_size_mb: int = 10
     max_video_size_mb: int = 150
@@ -76,6 +83,20 @@ class Settings(BaseSettings):
     @property
     def display_model_path(self) -> str:
         resolved = self.resolved_model_path
+        try:
+            rel = resolved.relative_to(BACKEND_DIR)
+            return f"backend/{rel.as_posix()}"
+        except ValueError:
+            return str(resolved)
+
+    @property
+    def resolved_vehicle_model_path(self) -> Path:
+        path = Path(self.vehicle_model_path)
+        return path if path.is_absolute() else (BACKEND_DIR / path)
+
+    @property
+    def display_vehicle_model_path(self) -> str:
+        resolved = self.resolved_vehicle_model_path
         try:
             rel = resolved.relative_to(BACKEND_DIR)
             return f"backend/{rel.as_posix()}"

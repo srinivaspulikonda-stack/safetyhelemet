@@ -3,13 +3,16 @@ import {
   BellRing,
   CheckCircle2,
   Clock,
+  Download,
   Eye,
   Filter,
   RefreshCw,
+  Trash2,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { AuthImage } from '../components/common/AuthImage';
+import { ConfirmModal } from '../components/common/ConfirmModal';
 import { EmptyState } from '../components/common/EmptyState';
 import { LoadingSpinner } from '../components/common/LoadingSpinner';
 import { StatCard } from '../components/common/StatCard';
@@ -34,6 +37,10 @@ export function SafetyAlertsPage() {
   const [loading, setLoading] = useState(true);
   const [updatingId, setUpdatingId] = useState(null);
   const [previewAlert, setPreviewAlert] = useState(null);
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [clearModalOpen, setClearModalOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [error, setError] = useState('');
   const [toast, setToast] = useState(null);
 
@@ -73,6 +80,51 @@ export function SafetyAlertsPage() {
       setToast({ type: 'error', message: extractApiError(err, 'Failed to update alert status.') });
     } finally {
       setUpdatingId(null);
+    }
+  };
+
+  const handleExport = async (format) => {
+    setExporting(true);
+    try {
+      await alertService.exportAlerts(
+        {
+          status: statusFilter !== 'All' ? statusFilter : undefined,
+          detection_type: sourceFilter !== 'All' ? sourceFilter : undefined,
+        },
+        format
+      );
+      setToast({ type: 'success', message: `Safety alerts exported as ${format.toUpperCase()}.` });
+    } catch (err) {
+      setToast({ type: 'error', message: extractApiError(err, `Failed to export ${format.toUpperCase()}.`) });
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const confirmDelete = async () => {
+    setDeleting(true);
+    try {
+      if (clearModalOpen) {
+        const res = await alertService.clearAlerts({
+          status: statusFilter !== 'All' ? statusFilter : undefined,
+          detection_type: sourceFilter !== 'All' ? sourceFilter : undefined,
+        });
+        setToast({ type: 'success', message: res.message || 'Safety alerts cleared.' });
+        setClearModalOpen(false);
+        setPreviewAlert(null);
+        setPage(1);
+      } else if (deleteTarget) {
+        await alertService.deleteAlert(deleteTarget.id);
+        setToast({ type: 'success', message: `Alert #${deleteTarget.id} deleted.` });
+        if (previewAlert?.id === deleteTarget.id) setPreviewAlert(null);
+        setDeleteTarget(null);
+      }
+      window.dispatchEvent(new Event('shdms:alerts-updated'));
+      await fetchAlerts();
+    } catch (err) {
+      setToast({ type: 'error', message: extractApiError(err, 'Failed to delete alert(s).') });
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -145,15 +197,44 @@ export function SafetyAlertsPage() {
           </select>
         </div>
 
-        <button
-          type="button"
-          onClick={fetchAlerts}
-          disabled={loading}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={exporting}
+            onClick={() => handleExport('csv')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Export CSV
+          </button>
+          <button
+            type="button"
+            disabled={exporting}
+            onClick={() => handleExport('json')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Export JSON
+          </button>
+          <button
+            type="button"
+            disabled={data.total === 0}
+            onClick={() => setClearModalOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-200 text-red-700 hover:bg-red-50 disabled:opacity-40 text-xs font-semibold cursor-pointer disabled:cursor-not-allowed"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            {statusFilter !== 'All' || sourceFilter !== 'All' ? 'Delete Filtered' : 'Clear All'}
+          </button>
+          <button
+            type="button"
+            onClick={fetchAlerts}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -185,6 +266,7 @@ export function SafetyAlertsPage() {
                   <th className="px-4 py-3 font-semibold">Source</th>
                   <th className="px-4 py-3 font-semibold">Status</th>
                   <th className="px-4 py-3 font-semibold">Update Status</th>
+                  <th className="px-4 py-3 font-semibold text-right">Delete</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -241,6 +323,16 @@ export function SafetyAlertsPage() {
                           <option value="Reviewed">Reviewed</option>
                           <option value="Resolved">Resolved</option>
                         </select>
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget(alert)}
+                          className="p-1.5 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 cursor-pointer"
+                          title={`Delete alert #${alert.id}`}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
                       </td>
                     </tr>
                   );
@@ -328,7 +420,7 @@ export function SafetyAlertsPage() {
             </div>
             <div className="px-6 py-4 bg-slate-50 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
               <StatusBadge value={previewAlert.alert_status} />
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 {['Pending', 'Reviewed', 'Resolved'].map((st) => (
                   <button
                     key={st}
@@ -344,11 +436,35 @@ export function SafetyAlertsPage() {
                     Mark {st}
                   </button>
                 ))}
+                <button
+                  type="button"
+                  onClick={() => setDeleteTarget(previewAlert)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-600 hover:bg-red-700 text-white cursor-pointer"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete
+                </button>
               </div>
             </div>
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        open={Boolean(deleteTarget || clearModalOpen)}
+        title={clearModalOpen ? 'Delete Matching Safety Alerts?' : `Delete Alert #${deleteTarget?.id}?`}
+        message={
+          clearModalOpen
+            ? 'This will permanently delete all safety alerts matching your current filters (and remove any unreferenced alert snapshots from disk).'
+            : 'This will permanently delete this safety alert from the database. This action cannot be undone.'
+        }
+        loading={deleting}
+        onConfirm={confirmDelete}
+        onCancel={() => {
+          setDeleteTarget(null);
+          setClearModalOpen(false);
+        }}
+      />
 
       <Toast message={toast?.message} type={toast?.type} onClose={() => setToast(null)} />
     </div>

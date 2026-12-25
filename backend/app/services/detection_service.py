@@ -44,6 +44,12 @@ from app.services.detector import (
     draw_detections,
     helmet_detector,
     transcode_to_h264,
+    vehicle_detector,
+)
+from app.services.vehicle_service import (
+    save_vehicle_capture,
+    serialize_vehicle,
+    vehicle_cooldown_tracker,
 )
 from app.services.storage import (
     db_path_to_api_url,
@@ -184,6 +190,7 @@ async def process_image_detection(upload: UploadFile, db: Session) -> ImageDetec
 
     try:
         raw_detections = helmet_detector.predict_frame(frame)
+        vehicle_dets = vehicle_detector.predict_frame(frame)
     except ModelNotConfiguredError as exc:
         safe_delete_db_file(orig_rel)
         raise HTTPException(
@@ -203,7 +210,7 @@ async def process_image_detection(upload: UploadFile, db: Session) -> ImageDetec
     compliance = calculate_compliance(helmet_count, total_workers)
     violation_status = _violation_status_for(total_workers, no_helmet_count)
 
-    annotated = draw_detections(frame, raw_detections)
+    annotated = draw_detections(frame, raw_detections, vehicle_detections=vehicle_dets)
     proc_abs, proc_rel = new_processed_path("img_det", ".jpg")
     saved_ok = cv2.imwrite(str(proc_abs), annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
     if not saved_ok:
@@ -235,10 +242,25 @@ async def process_image_detection(upload: UploadFile, db: Session) -> ImageDetec
             alert_message=ALERT_MESSAGE,
         )
 
+    saved_vehicles = [
+        save_vehicle_capture(
+            db,
+            frame_bgr=frame,
+            det=vdet,
+            source_type=DetectionType.IMAGE.value,
+            full_frame_rel_path=proc_rel,
+            detection_id=record.id,
+            alert_id=created_alert.id if created_alert else None,
+        )
+        for vdet in vehicle_dets
+    ]
+
     db.commit()
     db.refresh(record)
     if created_alert is not None:
         db.refresh(created_alert)
+    for vc in saved_vehicles:
+        db.refresh(vc)
 
     proc_url = db_path_to_api_url(proc_rel) or ""
     return ImageDetectionResponse(
@@ -254,6 +276,9 @@ async def process_image_detection(upload: UploadFile, db: Session) -> ImageDetec
         processed_image_url=proc_url,
         processed_filename=proc_abs.name,
         detections=_to_bbox_schemas(raw_detections, width, height),
+        vehicle_count=len(vehicle_dets),
+        vehicle_detections=_to_bbox_schemas(vehicle_dets, width, height),
+        captured_vehicles=[serialize_vehicle(vc) for vc in saved_vehicles],
         alert=_serialize_alert_summary(created_alert) if created_alert else None,
         created_at=record.created_at,
     )
@@ -301,6 +326,13 @@ async def process_video_detection(
     alert_cooldown_sec = settings.video_alert_cooldown_seconds
     max_alerts = settings.video_max_alerts
 
+    last_vehicle_dets: List[RawDetection] = []
+    pending_vehicle_captures: List[tuple[np.ndarray, RawDetection, str]] = []
+    vehicle_frame_dets = 0
+    last_vehicle_cap_sec = -1e9
+    veh_cooldown_sec = settings.video_vehicle_cooldown_seconds
+    max_veh_caps = settings.video_max_vehicle_captures
+
     frame_idx = 0
     frames_processed = 0
     last_detections: List[RawDetection] = []
@@ -332,6 +364,7 @@ async def process_video_detection(
             if run_inference:
                 try:
                     raw_dets = helmet_detector.predict_frame(frame)
+                    last_vehicle_dets = vehicle_detector.predict_frame(frame)
                 except ModelNotConfiguredError as exc:
                     raise HTTPException(
                         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -345,14 +378,16 @@ async def process_video_detection(
                 frame_nh = sum(1 for d in last_detections if d.label == LABEL_NO_HELMET)
                 helmet_frame_dets += frame_h
                 no_helmet_frame_dets += frame_nh
+                vehicle_frame_dets += len(last_vehicle_dets)
                 peak_workers = max(peak_workers, frame_h + frame_nh)
                 peak_no_helmet = max(peak_no_helmet, frame_nh)
                 for det in last_detections:
                     confidence_sum += det.confidence
                     confidence_count += 1
 
-                annotated = draw_detections(frame, last_detections)
+                annotated = draw_detections(frame, last_detections, vehicle_detections=last_vehicle_dets)
                 video_time_sec = frame_idx / fps
+                current_alert_snap: Optional[str] = None
                 if (
                     frame_nh > 0
                     and len(alert_snapshot_paths) < max_alerts
@@ -361,9 +396,27 @@ async def process_video_detection(
                     snap_abs, snap_rel = new_processed_path("vid_alert", ".jpg")
                     if cv2.imwrite(str(snap_abs), annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 88]):
                         alert_snapshot_paths.append(snap_rel)
+                        current_alert_snap = snap_rel
                         last_alert_time_sec = video_time_sec
+
+                if (
+                    last_vehicle_dets
+                    and len(pending_vehicle_captures) < max_veh_caps
+                    and (video_time_sec - last_vehicle_cap_sec) >= veh_cooldown_sec
+                ):
+                    veh_full_rel = current_alert_snap
+                    if veh_full_rel is None:
+                        v_abs, v_rel = new_processed_path("vid_veh", ".jpg")
+                        if cv2.imwrite(str(v_abs), annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 88]):
+                            veh_full_rel = v_rel
+                    if veh_full_rel is not None:
+                        for vdet in last_vehicle_dets:
+                            if len(pending_vehicle_captures) >= max_veh_caps:
+                                break
+                            pending_vehicle_captures.append((frame.copy(), vdet, veh_full_rel))
+                        last_vehicle_cap_sec = video_time_sec
             else:
-                annotated = draw_detections(frame, last_detections)
+                annotated = draw_detections(frame, last_detections, vehicle_detections=last_vehicle_dets)
 
             writer.write(annotated)
             frame_idx += 1
@@ -375,6 +428,8 @@ async def process_video_detection(
         proc_abs.unlink(missing_ok=True)
         for snap in alert_snapshot_paths:
             safe_delete_db_file(snap)
+        for _vf, _vd, v_rel in pending_vehicle_captures:
+            safe_delete_db_file(v_rel)
         safe_delete_db_file(orig_rel)
         raise
     finally:
@@ -386,6 +441,8 @@ async def process_video_detection(
         raw_tmp_abs.unlink(missing_ok=True)
         for snap in alert_snapshot_paths:
             safe_delete_db_file(snap)
+        for _vf, _vd, v_rel in pending_vehicle_captures:
+            safe_delete_db_file(v_rel)
         safe_delete_db_file(orig_rel)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -435,10 +492,27 @@ async def process_video_detection(
                 )
             )
 
+    saved_video_vehicles = []
+    first_alert_id = created_alerts[0].id if created_alerts else None
+    for v_frame, v_det, v_full_rel in pending_vehicle_captures:
+        saved_video_vehicles.append(
+            save_vehicle_capture(
+                db,
+                frame_bgr=v_frame,
+                det=v_det,
+                source_type=DetectionType.VIDEO.value,
+                full_frame_rel_path=v_full_rel,
+                detection_id=record.id,
+                alert_id=first_alert_id,
+            )
+        )
+
     db.commit()
     db.refresh(record)
     for alert in created_alerts:
         db.refresh(alert)
+    for vc in saved_video_vehicles:
+        db.refresh(vc)
 
     return VideoDetectionResponse(
         id=record.id,
@@ -465,6 +539,9 @@ async def process_video_detection(
         processed_filename=proc_abs.name,
         alerts_created=len(created_alerts),
         alerts=[_serialize_alert_summary(a) for a in created_alerts],
+        vehicles_captured=len(saved_video_vehicles),
+        vehicle_frame_detections=vehicle_frame_dets,
+        captured_vehicles=[serialize_vehicle(vc) for vc in saved_video_vehicles],
         created_at=record.created_at,
     )
 
@@ -487,6 +564,7 @@ async def process_live_frame(
 
     try:
         raw_detections = helmet_detector.predict_frame(frame)
+        vehicle_dets = vehicle_detector.predict_frame(frame)
     except ModelNotConfiguredError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -519,12 +597,14 @@ async def process_live_frame(
     saved_record_id: Optional[int] = None
     created_alert: Optional[SafetyAlert] = None
     saved_proc_url: Optional[str] = None
+    saved_proc_rel: Optional[str] = None
+    saved_vehicles = []
 
     if should_save_record:
-        annotated = draw_detections(frame, raw_detections)
+        annotated = draw_detections(frame, raw_detections, vehicle_detections=vehicle_dets)
         snap_abs, snap_rel = new_processed_path("live_det", ".jpg")
         saved_ok = cv2.imwrite(str(snap_abs), annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
-        proc_rel = snap_rel if saved_ok else None
+        saved_proc_rel = snap_rel if saved_ok else None
 
         record = DetectionRecord(
             detection_type=DetectionType.LIVE_CAMERA.value,
@@ -534,24 +614,52 @@ async def process_live_frame(
             compliance_percentage=compliance,
             violation_status=violation_status,
             original_file_path=None,
-            processed_file_path=proc_rel,
+            processed_file_path=saved_proc_rel,
         )
         db.add(record)
         db.flush()
         saved_record_id = record.id
-        saved_proc_url = db_path_to_api_url(proc_rel)
+        saved_proc_url = db_path_to_api_url(saved_proc_rel)
 
         if should_create_alert:
             created_alert = create_safety_alert(
                 db,
                 detection_id=record.id,
-                captured_image_path=proc_rel,
+                captured_image_path=saved_proc_rel,
                 alert_message=ALERT_MESSAGE,
             )
 
+    should_capture_vehicles = bool(vehicle_dets) and vehicle_cooldown_tracker.should_capture(
+        session_key,
+        cooldown_seconds=settings.vehicle_capture_cooldown_seconds,
+        force=should_create_alert,
+    )
+    if should_capture_vehicles:
+        veh_full_rel = saved_proc_rel
+        if veh_full_rel is None:
+            annotated = draw_detections(frame, raw_detections, vehicle_detections=vehicle_dets)
+            v_abs, v_rel = new_processed_path("live_veh", ".jpg")
+            if cv2.imwrite(str(v_abs), annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 88]):
+                veh_full_rel = v_rel
+        for vdet in vehicle_dets:
+            saved_vehicles.append(
+                save_vehicle_capture(
+                    db,
+                    frame_bgr=frame,
+                    det=vdet,
+                    source_type=DetectionType.LIVE_CAMERA.value,
+                    full_frame_rel_path=veh_full_rel,
+                    detection_id=saved_record_id,
+                    alert_id=created_alert.id if created_alert else None,
+                )
+            )
+
+    if should_save_record or saved_vehicles:
         db.commit()
         if created_alert is not None:
             db.refresh(created_alert)
+        for vc in saved_vehicles:
+            db.refresh(vc)
 
     processing_ms = round((time.perf_counter() - started) * 1000.0, 2)
     return LiveDetectionResponse(
@@ -563,6 +671,10 @@ async def process_live_frame(
         compliance_percentage=compliance,
         violation_status=violation_status,
         detections=_to_bbox_schemas(raw_detections, width, height),
+        vehicle_count=len(vehicle_dets),
+        vehicle_detections=_to_bbox_schemas(vehicle_dets, width, height),
+        vehicle_captured=bool(saved_vehicles),
+        captured_vehicles=[serialize_vehicle(vc) for vc in saved_vehicles],
         warning_active=no_helmet_count > 0,
         warning_message=ALERT_MESSAGE if no_helmet_count > 0 else None,
         record_saved=saved_record_id is not None,
@@ -673,3 +785,58 @@ def delete_detection_record(db: Session, detection_id: int) -> None:
 
     for db_path in set(filter(None, files_to_remove)):
         safe_delete_db_file(db_path)
+
+
+def _delete_records_and_files(db: Session, records: List[DetectionRecord]) -> int:
+    if not records:
+        return 0
+    files_to_remove: set[str] = set()
+    for record in records:
+        if record.original_file_path:
+            files_to_remove.add(record.original_file_path)
+        if record.processed_file_path:
+            files_to_remove.add(record.processed_file_path)
+        for alert in record.alerts:
+            if alert.captured_image_path:
+                files_to_remove.add(alert.captured_image_path)
+        db.delete(record)
+
+    count = len(records)
+    db.commit()
+    for db_path in files_to_remove:
+        safe_delete_db_file(db_path)
+    return count
+
+
+def bulk_delete_detection_records(db: Session, ids: List[int]) -> int:
+    unique_ids = list({int(i) for i in ids if int(i) > 0})
+    if not unique_ids:
+        return 0
+    records = db.execute(
+        select(DetectionRecord)
+        .options(joinedload(DetectionRecord.alerts))
+        .where(DetectionRecord.id.in_(unique_ids))
+    ).unique().scalars().all()
+    return _delete_records_and_files(db, records)
+
+
+def delete_filtered_detection_records(
+    db: Session,
+    *,
+    detection_type: Optional[str] = None,
+    violation_status: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> int:
+    query = select(DetectionRecord).options(joinedload(DetectionRecord.alerts))
+    if detection_type and detection_type != "All":
+        query = query.where(DetectionRecord.detection_type == detection_type)
+    if violation_status and violation_status != "All":
+        query = query.where(DetectionRecord.violation_status == violation_status)
+    if start_date:
+        query = query.where(DetectionRecord.created_at >= datetime.fromisoformat(start_date))
+    if end_date:
+        query = query.where(DetectionRecord.created_at < datetime.fromisoformat(end_date) + timedelta(days=1))
+
+    records = db.execute(query).unique().scalars().all()
+    return _delete_records_and_files(db, records)

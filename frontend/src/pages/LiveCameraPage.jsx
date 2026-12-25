@@ -4,6 +4,8 @@ import {
   BellRing,
   Camera,
   CameraOff,
+  Car,
+  Download,
   HardHat,
   Monitor,
   Play,
@@ -11,12 +13,14 @@ import {
   ShieldAlert,
   ShieldCheck,
   Square,
+  Trash2,
   Users,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AuthImage } from '../components/common/AuthImage';
+import { ConfirmModal } from '../components/common/ConfirmModal';
 import { EmptyState } from '../components/common/EmptyState';
 import { ModelStatusBanner } from '../components/common/ModelStatusBanner';
 import { StatCard } from '../components/common/StatCard';
@@ -26,6 +30,7 @@ import { useModelStatus } from '../hooks/useModelStatus';
 import { alertService } from '../services/alertService';
 import { extractApiError, formatDateTime } from '../services/api';
 import { detectionService } from '../services/detectionService';
+import { vehicleService } from '../services/vehicleService';
 
 function generateSessionId() {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
@@ -82,13 +87,20 @@ export function LiveCameraPage() {
   const [error, setError] = useState('');
   const [violations, setViolations] = useState([]);
   const [violationsLoading, setViolationsLoading] = useState(false);
+  const [vehicleCaptures, setVehicleCaptures] = useState([]);
+  const [vehiclesLoading, setVehiclesLoading] = useState(false);
   const [previewAlert, setPreviewAlert] = useState(null);
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [clearModalOpen, setClearModalOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [updatingId, setUpdatingId] = useState(null);
   const [toast, setToast] = useState(null);
   const [stats, setStats] = useState({
     total_workers: 0,
     helmet_count: 0,
     no_helmet_count: 0,
+    vehicle_count: 0,
     compliance_percentage: 0,
     violation_status: 'No Workers Detected',
     warning_active: false,
@@ -98,6 +110,7 @@ export function LiveCameraPage() {
     processing_ms: 0,
     frames_sent: 0,
     alerts_triggered: 0,
+    vehicles_captured: 0,
   });
 
   useEffect(() => {
@@ -150,9 +163,26 @@ export function LiveCameraPage() {
     }
   }, []);
 
+  const loadVehicleCaptures = useCallback(async () => {
+    setVehiclesLoading(true);
+    try {
+      const res = await vehicleService.getVehicles({
+        source_type: 'Live Camera',
+        page: 1,
+        page_size: 12,
+      });
+      setVehicleCaptures(res.items || []);
+    } catch {
+      // Leave existing captures intact on transient errors
+    } finally {
+      setVehiclesLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     loadViolations();
-  }, [loadViolations]);
+    loadVehicleCaptures();
+  }, [loadViolations, loadVehicleCaptures]);
 
   const clearOverlay = useCallback(() => {
     const canvas = overlayCanvasRef.current;
@@ -161,7 +191,7 @@ export function LiveCameraPage() {
     if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
   }, []);
 
-  const drawBoxes = useCallback((detections, videoEl) => {
+  const drawBoxes = useCallback((detections, vehicleDetections, videoEl) => {
     const canvas = overlayCanvasRef.current;
     if (!canvas || !videoEl) return;
 
@@ -177,7 +207,15 @@ export function LiveCameraPage() {
 
     const rect = getContainedVideoRect(videoEl);
 
-    detections.forEach((det) => {
+    const items = [
+      ...(vehicleDetections || []).map((d) => ({ det: d, color: '#3b82f6' })),
+      ...(detections || []).map((d) => ({
+        det: d,
+        color: d.label === 'Helmet' ? '#22c55e' : '#ef4444',
+      })),
+    ];
+
+    items.forEach(({ det, color }) => {
       const x1 = rect.x + det.nx1 * rect.width;
       const y1 = rect.y + det.ny1 * rect.height;
       const x2 = rect.x + det.nx2 * rect.width;
@@ -185,9 +223,6 @@ export function LiveCameraPage() {
       const boxW = x2 - x1;
       const boxH = y2 - y1;
       if (boxW <= 1 || boxH <= 1) return;
-
-      const isHelmet = det.label === 'Helmet';
-      const color = isHelmet ? '#22c55e' : '#ef4444';
 
       // Crisp bounding box
       ctx.strokeStyle = color;
@@ -298,7 +333,7 @@ export function LiveCameraPage() {
       );
       if (!activeRef.current) return;
 
-      drawBoxes(data.detections || [], video);
+      drawBoxes(data.detections || [], data.vehicle_detections || [], video);
       if (data.alert_created) {
         window.dispatchEvent(new Event('shdms:alerts-updated'));
         loadViolations();
@@ -307,11 +342,15 @@ export function LiveCameraPage() {
           message: `No-Helmet violation captured and stored (Alert #${data.alert?.id}).`,
         });
       }
+      if (data.vehicle_captured) {
+        loadVehicleCaptures();
+      }
       setError('');
       setStats((prev) => ({
         total_workers: data.total_workers,
         helmet_count: data.helmet_count,
         no_helmet_count: data.no_helmet_count,
+        vehicle_count: data.vehicle_count || 0,
         compliance_percentage: data.compliance_percentage,
         violation_status: data.violation_status,
         warning_active: data.warning_active,
@@ -321,6 +360,7 @@ export function LiveCameraPage() {
         processing_ms: data.processing_ms || 0,
         frames_sent: prev.frames_sent + 1,
         alerts_triggered: prev.alerts_triggered + (data.alert_created ? 1 : 0),
+        vehicles_captured: prev.vehicles_captured + (data.captured_vehicles?.length || 0),
       }));
     } catch (err) {
       if (err?.name !== 'CanceledError' && err?.code !== 'ERR_CANCELED') {
@@ -362,6 +402,7 @@ export function LiveCameraPage() {
         total_workers: 0,
         helmet_count: 0,
         no_helmet_count: 0,
+        vehicle_count: 0,
         compliance_percentage: 0,
         violation_status: 'No Workers Detected',
         warning_active: false,
@@ -371,6 +412,7 @@ export function LiveCameraPage() {
         processing_ms: 0,
         frames_sent: 0,
         alerts_triggered: 0,
+        vehicles_captured: 0,
       });
 
       activeRef.current = true;
@@ -481,6 +523,44 @@ export function LiveCameraPage() {
       setToast({ type: 'error', message: extractApiError(err, 'Failed to update status.') });
     } finally {
       setUpdatingId(null);
+    }
+  };
+
+  const handleExportLiveViolations = async (format = 'csv') => {
+    setExporting(true);
+    try {
+      await alertService.exportAlerts({ detection_type: 'Live Camera' }, format);
+      setToast({
+        type: 'success',
+        message: `Live violations exported as ${format.toUpperCase()}.`,
+      });
+    } catch (err) {
+      setToast({ type: 'error', message: extractApiError(err, 'Failed to export live violations.') });
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const confirmDeleteViolation = async () => {
+    setDeleting(true);
+    try {
+      if (clearModalOpen) {
+        const res = await alertService.clearAlerts({ detection_type: 'Live Camera' });
+        setToast({ type: 'success', message: res.message || 'Live camera violations cleared.' });
+        setClearModalOpen(false);
+        setPreviewAlert(null);
+      } else if (deleteTarget) {
+        await alertService.deleteAlert(deleteTarget.id);
+        setToast({ type: 'success', message: `Violation #${deleteTarget.id} deleted.` });
+        if (previewAlert?.id === deleteTarget.id) setPreviewAlert(null);
+        setDeleteTarget(null);
+      }
+      window.dispatchEvent(new Event('shdms:alerts-updated'));
+      await loadViolations();
+    } catch (err) {
+      setToast({ type: 'error', message: extractApiError(err, 'Failed to delete violation(s).') });
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -671,12 +751,15 @@ export function LiveCameraPage() {
           </div>
           <canvas ref={captureCanvasRef} className="hidden" />
           <div className="mt-3 flex flex-wrap items-center justify-between text-xs text-slate-500 gap-2">
-            <div className="flex items-center gap-4">
+            <div className="flex flex-wrap items-center gap-4">
               <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700">
                 <span className="h-3 w-3 rounded-sm bg-emerald-500" /> Helmet (Green Box)
               </span>
               <span className="inline-flex items-center gap-1.5 font-medium text-red-700">
                 <span className="h-3 w-3 rounded-sm bg-red-500" /> No Helmet (Red Box)
+              </span>
+              <span className="inline-flex items-center gap-1.5 font-medium text-blue-700">
+                <span className="h-3 w-3 rounded-sm bg-blue-500" /> Vehicle (Blue Box)
               </span>
             </div>
             <span>
@@ -708,6 +791,13 @@ export function LiveCameraPage() {
             accent="red"
           />
           <StatCard
+            title="Vehicles In Frame"
+            value={stats.vehicle_count}
+            subtitle={`${stats.vehicles_captured} vehicle image(s) captured this session`}
+            icon={Car}
+            accent="navy"
+          />
+          <StatCard
             title="Frame Compliance"
             value={`${Number(stats.compliance_percentage).toFixed(1)}%`}
             subtitle={
@@ -734,7 +824,25 @@ export function LiveCameraPage() {
               automatically to the database (with cooldown to avoid frame duplicates).
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={exporting}
+              onClick={() => handleExportLiveViolations('csv')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export CSV
+            </button>
+            <button
+              type="button"
+              disabled={violations.length === 0}
+              onClick={() => setClearModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-200 text-red-700 hover:bg-red-50 disabled:opacity-40 text-xs font-semibold cursor-pointer disabled:cursor-not-allowed"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Clear List
+            </button>
             <button
               type="button"
               onClick={loadViolations}
@@ -771,6 +879,7 @@ export function LiveCameraPage() {
                   <th className="px-4 py-3 font-semibold">No-Helmet</th>
                   <th className="px-4 py-3 font-semibold">Status</th>
                   <th className="px-4 py-3 font-semibold">Update</th>
+                  <th className="px-4 py-3 font-semibold text-right">Delete</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -820,11 +929,91 @@ export function LiveCameraPage() {
                           <option value="Resolved">Resolved</option>
                         </select>
                       </td>
+                      <td className="px-4 py-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget(alert)}
+                          className="p-1.5 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 cursor-pointer"
+                          title={`Delete violation #${alert.id}`}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </td>
                     </tr>
                   );
                 })}
               </tbody>
             </table>
+          </div>
+        )}
+      </div>
+
+      {/* Captured Vehicles List (Live Camera) */}
+      <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+              <Car className="h-4 w-4 text-blue-600" />
+              Captured Vehicles (Live Camera)
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Cropped vehicle close-up images (Motorcycle, Car, Truck, Bus, Bicycle) saved
+              automatically alongside helmet monitoring.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={loadVehicleCaptures}
+              disabled={vehiclesLoading}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${vehiclesLoading ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+            <Link
+              to="/vehicles"
+              className="inline-flex items-center gap-1 text-xs font-semibold text-orange-600 hover:text-orange-700 px-2"
+            >
+              Full Gallery <ArrowRight className="h-3.5 w-3.5" />
+            </Link>
+          </div>
+        </div>
+        {vehicleCaptures.length === 0 ? (
+          <EmptyState
+            icon={Car}
+            title="No live vehicle images captured yet"
+            description="When a motorcycle, car, truck, bus, or bicycle enters the frame, it gets a blue box and its cropped image is stored here."
+          />
+        ) : (
+          <div className="p-4 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+            {vehicleCaptures.map((vc) => {
+              const dt = formatDateTime(vc.created_at);
+              return (
+                <div
+                  key={vc.id}
+                  className="rounded-lg border border-slate-200 overflow-hidden bg-slate-50 flex flex-col"
+                >
+                  <div className="aspect-video bg-slate-950 overflow-hidden">
+                    <AuthImage
+                      src={vc.cropped_image_url || vc.captured_image_url}
+                      alt={`${vc.vehicle_type} #${vc.id}`}
+                      className="w-full h-full object-cover"
+                      fallbackText="N/A"
+                    />
+                  </div>
+                  <div className="p-2 text-[11px] flex flex-col gap-1">
+                    <div className="flex items-center justify-between gap-1">
+                      <StatusBadge value={vc.vehicle_type} />
+                      <span className="font-bold text-slate-700">
+                        {Number(vc.confidence).toFixed(0)}%
+                      </span>
+                    </div>
+                    <span className="text-slate-400 truncate">{dt.time}</span>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
@@ -861,6 +1050,26 @@ export function LiveCameraPage() {
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        open={Boolean(deleteTarget || clearModalOpen)}
+        title={
+          clearModalOpen
+            ? 'Clear All Live Camera Violations?'
+            : `Delete Violation Alert #${deleteTarget?.id}?`
+        }
+        message={
+          clearModalOpen
+            ? 'This will permanently delete all stored Live Camera safety alerts from the database.'
+            : 'This will permanently delete this violation alert from the database.'
+        }
+        loading={deleting}
+        onConfirm={confirmDeleteViolation}
+        onCancel={() => {
+          setDeleteTarget(null);
+          setClearModalOpen(false);
+        }}
+      />
 
       <Toast message={toast?.message} type={toast?.type} onClose={() => setToast(null)} />
     </div>

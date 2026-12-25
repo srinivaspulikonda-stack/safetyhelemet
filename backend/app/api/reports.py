@@ -1,7 +1,7 @@
 """Reports, analytics, and CSV export routes."""
 
 from datetime import date
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import Response
@@ -11,7 +11,12 @@ from app.api.deps import get_current_admin
 from app.database.connection import get_db
 from app.models.admin import Admin
 from app.schemas.report import PeriodReportResponse, ReportSummaryResponse
-from app.services.report_service import generate_csv_report, get_period_report, get_report_summary
+from app.services.report_service import (
+    generate_csv_report,
+    generate_json_report,
+    get_period_report,
+    get_report_summary,
+)
 
 router = APIRouter(prefix="/reports", tags=["Reports"])
 
@@ -84,20 +89,29 @@ def reports_monthly(
 
 
 @router.get("/export")
-def export_report_csv(
+def export_report(
+    format: Literal["csv", "json"] = Query(default="csv"),
     start_date: Optional[date] = Query(default=None),
     end_date: Optional[date] = Query(default=None),
     detection_type: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
     _admin: Admin = Depends(get_current_admin),
 ) -> Response:
-    csv_text = generate_csv_report(
-        db,
+    date_part = f"{start_date or 'all'}_to_{end_date or 'all'}"
+    kwargs = dict(
         start_date=start_date.isoformat() if start_date else None,
         end_date=end_date.isoformat() if end_date else None,
         detection_type=detection_type,
     )
-    date_part = f"{start_date or 'all'}_to_{end_date or 'all'}"
+    if format == "json":
+        json_text = generate_json_report(db, **kwargs)
+        filename = f"safety_helmet_report_{date_part}.json"
+        return Response(
+            content=json_text.encode("utf-8"),
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    csv_text = generate_csv_report(db, **kwargs)
     filename = f"safety_helmet_report_{date_part}.csv"
     return Response(
         content=csv_text.encode("utf-8-sig"),

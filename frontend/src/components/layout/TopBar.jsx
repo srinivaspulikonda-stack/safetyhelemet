@@ -17,7 +17,11 @@ const PAGE_TITLES = {
   },
   '/live-camera': {
     title: 'Real-Time Live Camera Detection',
-    subtitle: 'Monitor webcam streams with cooldown-controlled safety violation alerts',
+    subtitle: 'Monitor webcam streams with helmet and vehicle capture alerts',
+  },
+  '/vehicles': {
+    title: 'Captured Vehicles Gallery',
+    subtitle: 'View, download, export, and manage captured vehicle snapshots and crops',
   },
   '/alerts': {
     title: 'Safety Alerts Management',

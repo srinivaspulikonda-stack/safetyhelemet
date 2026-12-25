@@ -4,6 +4,7 @@ from collections import defaultdict
 import csv
 from datetime import datetime, timedelta
 import io
+import json
 from typing import Dict, List, Optional
 
 from sqlalchemy import select
@@ -196,3 +197,38 @@ def generate_csv_report(
             _sanitize_csv_cell(rec.violation_status),
         ])
     return output.getvalue()
+
+
+def generate_json_report(
+    db: Session,
+    *,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    detection_type: Optional[str] = None,
+) -> str:
+    records = _fetch_records(db, start_date, end_date, detection_type)
+    summary = get_report_summary(
+        db,
+        start_date=start_date,
+        end_date=end_date,
+        detection_type=detection_type,
+    )
+    payload = {
+        "summary": summary.model_dump(mode="json"),
+        "records": [
+            {
+                "id": rec.id,
+                "date": rec.created_at.strftime("%Y-%m-%d"),
+                "time_utc": rec.created_at.strftime("%H:%M:%S"),
+                "detection_type": rec.detection_type,
+                "total_workers": rec.total_workers,
+                "helmet_count": rec.helmet_count,
+                "no_helmet_count": rec.no_helmet_count,
+                "compliance_percentage": float(rec.compliance_percentage),
+                "violation_status": rec.violation_status,
+                "created_at": rec.created_at.isoformat(),
+            }
+            for rec in records
+        ],
+    }
+    return json.dumps(payload, indent=2)

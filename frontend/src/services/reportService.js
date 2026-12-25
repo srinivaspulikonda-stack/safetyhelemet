@@ -17,14 +17,14 @@ export const reportService = {
     const { data } = await api.get('/reports/monthly', { params });
     return data;
   },
-  async exportCsv(params) {
+  async exportReport(params, format = 'csv') {
     const response = await api.get('/reports/export', {
-      params,
+      params: { ...params, format },
       responseType: 'blob',
     });
     const disposition = response.headers['content-disposition'] || '';
     const match = disposition.match(/filename="?([^"]+)"?/i);
-    const filename = match ? match[1] : 'safety_helmet_report.csv';
+    const filename = match ? match[1] : `safety_helmet_report.${format}`;
     const url = URL.createObjectURL(response.data);
     const anchor = document.createElement('a');
     anchor.href = url;
@@ -33,5 +33,8 @@ export const reportService = {
     anchor.click();
     anchor.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
+  },
+  async exportCsv(params) {
+    return this.exportReport(params, 'csv');
   },
 };

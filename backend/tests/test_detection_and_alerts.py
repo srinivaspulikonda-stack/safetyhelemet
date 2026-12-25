@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from app.core.constants import ALERT_MESSAGE, LABEL_HELMET, LABEL_NO_HELMET
-from app.services.detector import RawDetection, helmet_detector
+from app.services.detector import RawDetection, helmet_detector, vehicle_detector
 
 
 def _make_jpeg_bytes(width: int = 320, height: int = 240) -> bytes:
@@ -226,3 +226,60 @@ def test_live_detection_cooldown_and_alert_status_transitions(test_env, auth_hea
     assert alerts_res["total"] == 1
     assert alerts_res["resolved_count"] == 1
     assert alerts_res["pending_count"] == 0
+
+
+def test_vehicle_image_capture_list_export_and_delete(test_env, auth_headers, monkeypatch):
+    client = test_env["client"]
+    img_bytes = _make_jpeg_bytes(400, 300)
+
+    _mock_ready_model(
+        monkeypatch,
+        lambda _frame: [
+            RawDetection(label=LABEL_NO_HELMET, raw_class="No Helmet", confidence=0.91, x1=150, y1=40, x2=220, y2=120),
+        ],
+    )
+    monkeypatch.setattr(
+        vehicle_detector,
+        "predict_frame",
+        lambda _frame: [
+            RawDetection(label="Motorcycle", raw_class="motorcycle", confidence=0.89, x1=80, y1=110, x2=300, y2=270),
+        ],
+    )
+
+    resp = client.post(
+        "/api/detection/image",
+        headers=auth_headers,
+        files={"file": ("rider.jpg", io.BytesIO(img_bytes), "image/jpeg")},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["vehicle_count"] == 1
+    assert len(data["captured_vehicles"]) == 1
+    vc = data["captured_vehicles"][0]
+    assert vc["vehicle_type"] == "Motorcycle"
+    assert vc["alert_id"] == data["alert"]["id"]
+    assert vc["cropped_image_url"]
+
+    # Cropped vehicle image is readable over protected media endpoint
+    crop_dl = client.get(vc["cropped_image_url"], headers=auth_headers)
+    assert crop_dl.status_code == 200
+    assert crop_dl.headers["content-type"].startswith("image/")
+
+    # Listing & filtering
+    vlist = client.get("/api/vehicles", headers=auth_headers, params={"vehicle_type": "Motorcycle"}).json()
+    assert vlist["total"] == 1
+    assert vlist["type_counts"]["Motorcycle"] == 1
+
+    # CSV & JSON exports
+    v_csv = client.get("/api/vehicles/export", headers=auth_headers, params={"format": "csv"})
+    assert v_csv.status_code == 200
+    assert "Motorcycle" in v_csv.content.decode("utf-8-sig")
+
+    v_json = client.get("/api/vehicles/export", headers=auth_headers, params={"format": "json"})
+    assert v_json.status_code == 200
+    assert len(v_json.json()) == 1
+
+    # Delete capture
+    del_resp = client.delete(f"/api/vehicles/{vc['id']}", headers=auth_headers)
+    assert del_resp.status_code == 200
+    assert client.get("/api/vehicles", headers=auth_headers).json()["total"] == 0

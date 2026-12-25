@@ -6,6 +6,7 @@ import {
   HardHat,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
   Users,
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
@@ -13,11 +14,13 @@ import { DailyViolationBarChart } from '../components/charts/DailyViolationBarCh
 import { HelmetPieChart } from '../components/charts/HelmetPieChart';
 import { MonthlyTrendChart } from '../components/charts/MonthlyTrendChart';
 import { WeeklyStatsChart } from '../components/charts/WeeklyStatsChart';
+import { ConfirmModal } from '../components/common/ConfirmModal';
 import { EmptyState } from '../components/common/EmptyState';
 import { LoadingSpinner } from '../components/common/LoadingSpinner';
 import { StatCard } from '../components/common/StatCard';
 import { Toast } from '../components/common/Toast';
 import { extractApiError } from '../services/api';
+import { detectionService } from '../services/detectionService';
 import { reportService } from '../services/reportService';
 
 export function ReportsPage() {
@@ -31,6 +34,8 @@ export function ReportsPage() {
   const [monthly, setMonthly] = useState([]);
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState('');
   const [toast, setToast] = useState(null);
 
@@ -64,19 +69,41 @@ export function ReportsPage() {
     loadReports();
   }, [loadReports]);
 
-  const handleExport = async () => {
+  const handleExport = async (format = 'csv') => {
     setExporting(true);
     try {
-      await reportService.exportCsv({
+      await reportService.exportReport(
+        {
+          start_date: startDate || undefined,
+          end_date: endDate || undefined,
+          detection_type: sourceFilter !== 'All' ? sourceFilter : undefined,
+        },
+        format
+      );
+      setToast({ type: 'success', message: `${format.toUpperCase()} safety report downloaded.` });
+    } catch (err) {
+      setToast({ type: 'error', message: extractApiError(err, `Failed to export ${format.toUpperCase()} report.`) });
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const confirmDeleteFiltered = async () => {
+    setDeleting(true);
+    try {
+      const res = await detectionService.clearHistory({
         start_date: startDate || undefined,
         end_date: endDate || undefined,
         detection_type: sourceFilter !== 'All' ? sourceFilter : undefined,
       });
-      setToast({ type: 'success', message: 'CSV safety report downloaded.' });
+      setToast({ type: 'success', message: res.message || 'Filtered detection data deleted.' });
+      setDeleteModalOpen(false);
+      window.dispatchEvent(new Event('shdms:alerts-updated'));
+      await loadReports();
     } catch (err) {
-      setToast({ type: 'error', message: extractApiError(err, 'Failed to export CSV report.') });
+      setToast({ type: 'error', message: extractApiError(err, 'Failed to delete detection data.') });
     } finally {
-      setExporting(false);
+      setDeleting(false);
     }
   };
 
@@ -150,15 +177,35 @@ export function ReportsPage() {
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={handleExport}
-          disabled={exporting}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-orange-500 hover:bg-orange-600 disabled:opacity-60 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer"
-        >
-          <Download className="h-4 w-4" />
-          {exporting ? 'Exporting...' : 'Download CSV Report'}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => handleExport('csv')}
+            disabled={exporting}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-orange-500 hover:bg-orange-600 disabled:opacity-60 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer"
+          >
+            <Download className="h-4 w-4" />
+            {exporting ? 'Exporting...' : 'Export CSV'}
+          </button>
+          <button
+            type="button"
+            onClick={() => handleExport('json')}
+            disabled={exporting}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold shadow-sm transition-colors cursor-pointer"
+          >
+            <Download className="h-4 w-4" />
+            Export JSON
+          </button>
+          <button
+            type="button"
+            disabled={(summary?.total_detections ?? 0) === 0}
+            onClick={() => setDeleteModalOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-red-200 text-red-700 hover:bg-red-50 disabled:opacity-40 text-xs font-semibold cursor-pointer disabled:cursor-not-allowed"
+          >
+            <Trash2 className="h-4 w-4" />
+            {startDate || endDate || sourceFilter !== 'All' ? 'Delete Filtered Data' : 'Delete All Data'}
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -323,6 +370,15 @@ export function ReportsPage() {
           </div>
         </>
       )}
+
+      <ConfirmModal
+        open={deleteModalOpen}
+        title="Delete Detection Data?"
+        message="This will permanently delete all detection records, linked safety alerts, and stored media files matching your current date and source filters. This action cannot be undone."
+        loading={deleting}
+        onConfirm={confirmDeleteFiltered}
+        onCancel={() => setDeleteModalOpen(false)}
+      />
 
       <Toast message={toast?.message} type={toast?.type} onClose={() => setToast(null)} />
     </div>

@@ -1,10 +1,13 @@
 """Safety alert generation, cooldown tracking, filtering, and status updates."""
 
 from datetime import datetime, timedelta
+import csv
+import io
+import json
 import math
 import threading
 import time
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
@@ -14,7 +17,7 @@ from app.core.constants import ALERT_MESSAGE, AlertStatus
 from app.models.alert import SafetyAlert
 from app.models.detection import DetectionRecord
 from app.schemas.alert import AlertItemResponse, PaginatedAlertsResponse
-from app.services.storage import db_path_to_api_url
+from app.services.storage import db_path_to_api_url, safe_delete_db_file
 
 
 class LiveCooldownTracker:
@@ -202,3 +205,154 @@ def update_alert_status(db: Session, alert_id: int, new_status: AlertStatus) -> 
     db.commit()
     db.refresh(alert)
     return serialize_alert_item(alert)
+
+
+def _sanitize_csv_value(value: object) -> str:
+    text = str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{text}"
+    return text
+
+
+def _cleanup_orphan_alert_image(db: Session, image_path: Optional[str]) -> None:
+    """Delete an alert snapshot only if no detection record or other alert still references it."""
+    if not image_path:
+        return
+    ref_in_records = db.execute(
+        select(func.count(DetectionRecord.id)).where(DetectionRecord.processed_file_path == image_path)
+    ).scalar() or 0
+    ref_in_alerts = db.execute(
+        select(func.count(SafetyAlert.id)).where(SafetyAlert.captured_image_path == image_path)
+    ).scalar() or 0
+    if int(ref_in_records) == 0 and int(ref_in_alerts) == 0:
+        safe_delete_db_file(image_path)
+
+
+def delete_alert(db: Session, alert_id: int) -> None:
+    alert = db.get(SafetyAlert, alert_id)
+    if alert is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Safety alert not found.")
+    image_path = alert.captured_image_path
+    db.delete(alert)
+    db.commit()
+    _cleanup_orphan_alert_image(db, image_path)
+
+
+def delete_filtered_alerts(
+    db: Session,
+    *,
+    status_filter: Optional[str] = None,
+    detection_type: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> int:
+    query = select(SafetyAlert).join(DetectionRecord)
+    if status_filter and status_filter != "All":
+        query = query.where(SafetyAlert.alert_status == status_filter)
+    if detection_type and detection_type != "All":
+        query = query.where(DetectionRecord.detection_type == detection_type)
+    if start_date:
+        query = query.where(SafetyAlert.created_at >= datetime.fromisoformat(start_date))
+    if end_date:
+        query = query.where(SafetyAlert.created_at < datetime.fromisoformat(end_date) + timedelta(days=1))
+
+    alerts = db.execute(query).scalars().all()
+    if not alerts:
+        return 0
+    image_paths = {a.captured_image_path for a in alerts if a.captured_image_path}
+    for alert in alerts:
+        db.delete(alert)
+    count = len(alerts)
+    db.commit()
+    for path in image_paths:
+        _cleanup_orphan_alert_image(db, path)
+    return count
+
+
+def _fetch_filtered_alerts(
+    db: Session,
+    *,
+    status_filter: Optional[str] = None,
+    detection_type: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> List[SafetyAlert]:
+    query = select(SafetyAlert).join(DetectionRecord).options(joinedload(SafetyAlert.detection))
+    if status_filter and status_filter != "All":
+        query = query.where(SafetyAlert.alert_status == status_filter)
+    if detection_type and detection_type != "All":
+        query = query.where(DetectionRecord.detection_type == detection_type)
+    if start_date:
+        query = query.where(SafetyAlert.created_at >= datetime.fromisoformat(start_date))
+    if end_date:
+        query = query.where(SafetyAlert.created_at < datetime.fromisoformat(end_date) + timedelta(days=1))
+    return db.execute(query.order_by(SafetyAlert.created_at.desc(), SafetyAlert.id.desc())).scalars().all()
+
+
+def export_alerts_csv(
+    db: Session,
+    *,
+    status_filter: Optional[str] = None,
+    detection_type: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> str:
+    alerts = _fetch_filtered_alerts(
+        db,
+        status_filter=status_filter,
+        detection_type=detection_type,
+        start_date=start_date,
+        end_date=end_date,
+    )
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow([
+        "Alert ID",
+        "Detection ID",
+        "Date",
+        "Time (UTC)",
+        "Source",
+        "Violation Type",
+        "Alert Message",
+        "Status",
+        "Total Workers",
+        "Helmet Count",
+        "No-Helmet Count",
+        "Compliance (%)",
+    ])
+    for alert in alerts:
+        det = alert.detection
+        writer.writerow([
+            alert.id,
+            alert.detection_id,
+            alert.created_at.strftime("%Y-%m-%d"),
+            alert.created_at.strftime("%H:%M:%S"),
+            _sanitize_csv_value(det.detection_type if det else "Unknown"),
+            "No Helmet Detected",
+            _sanitize_csv_value(alert.alert_message),
+            _sanitize_csv_value(alert.alert_status),
+            det.total_workers if det else 0,
+            det.helmet_count if det else 0,
+            det.no_helmet_count if det else 0,
+            f"{float(det.compliance_percentage):.2f}" if det else "0.00",
+        ])
+    return out.getvalue()
+
+
+def export_alerts_json(
+    db: Session,
+    *,
+    status_filter: Optional[str] = None,
+    detection_type: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> str:
+    alerts = _fetch_filtered_alerts(
+        db,
+        status_filter=status_filter,
+        detection_type=detection_type,
+        start_date=start_date,
+        end_date=end_date,
+    )
+    payload = [serialize_alert_item(a).model_dump(mode="json") for a in alerts]
+    return json.dumps(payload, indent=2)

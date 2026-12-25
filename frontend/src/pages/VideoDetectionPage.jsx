@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  Car,
   Download,
   Film,
   HardHat,
@@ -282,7 +283,7 @@ export function VideoDetectionPage() {
       {/* Results Statistics */}
       {result && (
         <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-4">
             <StatCard
               title="Tracked Workers"
               value={result.total_workers}
@@ -317,6 +318,13 @@ export function VideoDetectionPage() {
               subtitle={`${result.frames_processed}/${result.total_frames} frames • ${result.duration_seconds}s`}
               icon={AlertTriangle}
               accent="orange"
+            />
+            <StatCard
+              title="Vehicles Captured"
+              value={result.vehicles_captured || 0}
+              subtitle={`${result.vehicle_frame_detections || 0} frame hits`}
+              icon={Car}
+              accent="navy"
             />
           </div>
         </div>

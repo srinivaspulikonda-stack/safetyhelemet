@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  Car,
   Download,
   HardHat,
   ImagePlus,
@@ -276,7 +277,7 @@ export function ImageDetectionPage() {
             </div>
           )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-4">
             <StatCard title="Total Workers" value={result.total_workers} icon={Users} accent="navy" />
             <StatCard title="Helmet Count" value={result.helmet_count} icon={HardHat} accent="green" />
             <StatCard
@@ -284,6 +285,13 @@ export function ImageDetectionPage() {
               value={result.no_helmet_count}
               icon={ShieldAlert}
               accent="red"
+            />
+            <StatCard
+              title="Vehicles"
+              value={result.vehicle_count || 0}
+              subtitle="Captured & cropped"
+              icon={Car}
+              accent="navy"
             />
             <StatCard
               title="Avg Confidence"
@@ -298,6 +306,53 @@ export function ImageDetectionPage() {
               accent={result.no_helmet_count > 0 ? 'amber' : 'green'}
             />
           </div>
+
+          {result.captured_vehicles?.length > 0 && (
+            <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-5">
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2 mb-3">
+                <Car className="h-4 w-4 text-blue-600" />
+                Captured Vehicle Images ({result.captured_vehicles.length})
+              </h3>
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
+                {result.captured_vehicles.map((vc) => (
+                  <div
+                    key={vc.id}
+                    className="rounded-lg border border-slate-200 overflow-hidden bg-slate-50 flex flex-col"
+                  >
+                    <div className="aspect-video bg-slate-950 overflow-hidden">
+                      <AuthImage
+                        src={vc.cropped_image_url || vc.captured_image_url}
+                        alt={`${vc.vehicle_type} #${vc.id}`}
+                        className="w-full h-full object-cover"
+                        fallbackText="N/A"
+                      />
+                    </div>
+                    <div className="p-2.5 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <StatusBadge value={vc.vehicle_type} />
+                        <span className="text-xs font-bold text-slate-800">
+                          {Number(vc.confidence).toFixed(1)}%
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          downloadProtectedFile(
+                            vc.cropped_image_url || vc.captured_image_url,
+                            vc.cropped_filename || `vehicle_${vc.id}.jpg`
+                          )
+                        }
+                        className="w-full inline-flex items-center justify-center gap-1 px-2 py-1 rounded-md bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold cursor-pointer"
+                      >
+                        <Download className="h-3 w-3" />
+                        Download
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {result.detections?.length > 0 && (
             <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">

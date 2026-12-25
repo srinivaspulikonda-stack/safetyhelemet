@@ -135,3 +135,56 @@ def test_dashboard_history_reports_and_csv(test_env, auth_headers):
 
     # Sanity check remaining record
     assert client.get(f"/api/detection/history/{r1_id}", headers=auth_headers).status_code == 200
+
+
+def test_bulk_delete_alert_delete_and_json_csv_exports(test_env, auth_headers):
+    client = test_env["client"]
+    r1_id, r2_id, r3_id = _seed_records(test_env["session_factory"])
+
+    # Reports JSON export
+    json_rep = client.get("/api/reports/export", headers=auth_headers, params={"format": "json"})
+    assert json_rep.status_code == 200
+    assert "application/json" in json_rep.headers["content-type"]
+    rep_data = json_rep.json()
+    assert rep_data["summary"]["total_detections"] == 3
+    assert len(rep_data["records"]) == 3
+
+    # Alerts CSV & JSON export
+    alerts_csv = client.get("/api/alerts/export", headers=auth_headers, params={"format": "csv"})
+    assert alerts_csv.status_code == 200
+    assert "text/csv" in alerts_csv.headers["content-type"]
+    assert "Alert ID" in alerts_csv.content.decode("utf-8-sig")
+
+    alerts_json = client.get("/api/alerts/export", headers=auth_headers, params={"format": "json"})
+    assert alerts_json.status_code == 200
+    alerts_list = alerts_json.json()
+    assert len(alerts_list) == 2
+
+    # Delete a single alert without deleting its parent detection record
+    first_alert_id = alerts_list[0]["id"]
+    del_alert = client.delete(f"/api/alerts/{first_alert_id}", headers=auth_headers)
+    assert del_alert.status_code == 200
+    assert client.get("/api/alerts", headers=auth_headers).json()["total"] == 1
+
+    # Clear remaining alerts
+    clear_alerts = client.delete("/api/alerts", headers=auth_headers)
+    assert clear_alerts.status_code == 200
+    assert clear_alerts.json()["deleted_count"] == 1
+    assert client.get("/api/alerts", headers=auth_headers).json()["total"] == 0
+
+    # Bulk delete selected history records
+    bulk = client.post(
+        "/api/detection/history/bulk-delete",
+        headers=auth_headers,
+        json={"ids": [r1_id, r2_id]},
+    )
+    assert bulk.status_code == 200
+    assert bulk.json()["deleted_count"] == 2
+    assert client.get("/api/detection/history", headers=auth_headers).json()["total"] == 1
+
+    # Clear filtered/all remaining history records
+    clear_hist = client.delete("/api/detection/history", headers=auth_headers)
+    assert clear_hist.status_code == 200
+    assert clear_hist.json()["deleted_count"] == 1
+    assert client.get("/api/detection/history", headers=auth_headers).json()["total"] == 0
+    assert client.get(f"/api/detection/history/{r3_id}", headers=auth_headers).status_code == 404

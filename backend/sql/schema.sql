@@ -53,3 +53,29 @@ CREATE TABLE IF NOT EXISTS safety_alerts (
     ON DELETE CASCADE
     ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS vehicle_captures (
+  id INT NOT NULL AUTO_INCREMENT,
+  detection_id INT NULL,
+  alert_id INT NULL,
+  source_type VARCHAR(30) NOT NULL COMMENT 'Image | Video | Live Camera',
+  vehicle_type VARCHAR(30) NOT NULL COMMENT 'Bicycle | Car | Motorcycle | Bus | Truck',
+  confidence DECIMAL(5, 2) NOT NULL DEFAULT 0.00,
+  captured_image_path VARCHAR(512) NULL,
+  cropped_image_path VARCHAR(512) NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  INDEX idx_vehicle_captures_created_at (created_at),
+  INDEX idx_vehicle_captures_source_type (source_type),
+  INDEX idx_vehicle_captures_vehicle_type (vehicle_type),
+  INDEX idx_vehicle_captures_detection_id (detection_id),
+  INDEX idx_vehicle_captures_alert_id (alert_id),
+  CONSTRAINT fk_vehicle_captures_detection
+    FOREIGN KEY (detection_id) REFERENCES detection_records (id)
+    ON DELETE CASCADE
+    ON UPDATE CASCADE,
+  CONSTRAINT fk_vehicle_captures_alert
+    FOREIGN KEY (alert_id) REFERENCES safety_alerts (id)
+    ON DELETE SET NULL
+    ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
