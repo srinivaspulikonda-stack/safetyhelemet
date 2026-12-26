@@ -288,7 +288,7 @@ export function VideoDetectionPage() {
       {/* Results Statistics */}
       {result && (
         <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-4">
             <StatCard
               title="Tracked Workers"
               value={result.total_workers}
@@ -311,11 +311,18 @@ export function VideoDetectionPage() {
               accent="red"
             />
             <StatCard
+              title="Uncertain Workers"
+              value={result.uncertain_count || 0}
+              subtitle={`${result.uncertain_frame_detections || 0} frame hits`}
+              icon={AlertTriangle}
+              accent="amber"
+            />
+            <StatCard
               title="Compliance"
               value={`${Number(result.compliance_percentage).toFixed(1)}%`}
               subtitle={`Avg conf: ${Number(result.average_confidence).toFixed(1)}%`}
               icon={ShieldCheck}
-              accent={result.no_helmet_count > 0 ? 'amber' : 'green'}
+              accent={result.no_helmet_count > 0 || (result.uncertain_count || 0) > 0 ? 'amber' : 'green'}
             />
             <StatCard
               title="Alerts Created"

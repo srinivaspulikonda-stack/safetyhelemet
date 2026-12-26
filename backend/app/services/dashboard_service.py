@@ -33,6 +33,7 @@ def get_dashboard_statistics(db: Session) -> DashboardStatisticsResponse:
             func.coalesce(func.sum(DetectionRecord.total_workers), 0),
             func.coalesce(func.sum(DetectionRecord.helmet_count), 0),
             func.coalesce(func.sum(DetectionRecord.no_helmet_count), 0),
+            func.coalesce(func.sum(DetectionRecord.uncertain_count), 0),
         )
     ).one()
 
@@ -40,6 +41,7 @@ def get_dashboard_statistics(db: Session) -> DashboardStatisticsResponse:
     total_workers = int(agg[1] or 0)
     total_helmets = int(agg[2] or 0)
     total_no_helmets = int(agg[3] or 0)
+    total_uncertain = int(agg[4] or 0)
 
     total_violations = int(
         db.execute(
@@ -65,12 +67,13 @@ def get_dashboard_statistics(db: Session) -> DashboardStatisticsResponse:
     ).scalars().all()
 
     daily_map: Dict[date, Dict[str, int]] = defaultdict(
-        lambda: {"helmet": 0, "no_helmet": 0, "total_workers": 0, "violations": 0}
+        lambda: {"helmet": 0, "no_helmet": 0, "uncertain": 0, "total_workers": 0, "violations": 0}
     )
     for rec in daily_records:
         bucket = rec.created_at.date()
         daily_map[bucket]["helmet"] += int(rec.helmet_count)
         daily_map[bucket]["no_helmet"] += int(rec.no_helmet_count)
+        daily_map[bucket]["uncertain"] += int(getattr(rec, "uncertain_count", 0) or 0)
         daily_map[bucket]["total_workers"] += int(rec.total_workers)
         if rec.no_helmet_count > 0:
             daily_map[bucket]["violations"] += 1
@@ -84,6 +87,7 @@ def get_dashboard_statistics(db: Session) -> DashboardStatisticsResponse:
                 date=day.isoformat(),
                 helmet_count=stats["helmet"],
                 no_helmet_count=stats["no_helmet"],
+                uncertain_count=stats["uncertain"],
                 total_workers=stats["total_workers"],
                 violations=stats["violations"],
             )
@@ -104,6 +108,7 @@ def get_dashboard_statistics(db: Session) -> DashboardStatisticsResponse:
         w_detections = 0
         w_helmets = 0
         w_no_helmets = 0
+        w_uncertain = 0
         w_workers = 0
         for rec in weekly_records:
             d = rec.created_at.date()
@@ -111,6 +116,7 @@ def get_dashboard_statistics(db: Session) -> DashboardStatisticsResponse:
                 w_detections += 1
                 w_helmets += int(rec.helmet_count)
                 w_no_helmets += int(rec.no_helmet_count)
+                w_uncertain += int(getattr(rec, "uncertain_count", 0) or 0)
                 w_workers += int(rec.total_workers)
         weekly_statistics.append(
             WeeklyStatPoint(
@@ -120,6 +126,7 @@ def get_dashboard_statistics(db: Session) -> DashboardStatisticsResponse:
                 detections=w_detections,
                 helmet_count=w_helmets,
                 no_helmet_count=w_no_helmets,
+                uncertain_count=w_uncertain,
                 total_workers=w_workers,
                 compliance_percentage=calculate_compliance(w_helmets, w_workers),
             )
@@ -130,6 +137,7 @@ def get_dashboard_statistics(db: Session) -> DashboardStatisticsResponse:
         total_workers_detected=total_workers,
         total_helmet_detections=total_helmets,
         total_no_helmet_detections=total_no_helmets,
+        total_uncertain_detections=total_uncertain,
         total_safety_violations=total_violations,
         pending_alerts_count=pending_alerts,
         safety_compliance_percentage=calculate_compliance(total_helmets, total_workers),
@@ -160,6 +168,7 @@ def get_recent_activity(db: Session, limit: int = 8) -> RecentActivityResponse:
                 total_workers=d.total_workers,
                 helmet_count=d.helmet_count,
                 no_helmet_count=d.no_helmet_count,
+                uncertain_count=int(getattr(d, "uncertain_count", 0) or 0),
                 compliance_percentage=float(d.compliance_percentage),
                 violation_status=d.violation_status,
                 processed_image_url=(

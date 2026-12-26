@@ -10,6 +10,7 @@ class ReportSummaryResponse(BaseModel):
     total_workers: int
     total_helmet_detections: int
     total_no_helmet_detections: int
+    total_uncertain_detections: int = 0
     total_violations: int
     safety_compliance_percentage: float
     image_detections: int
@@ -27,6 +28,7 @@ class PeriodReportPoint(BaseModel):
     total_workers: int
     helmet_count: int
     no_helmet_count: int
+    uncertain_count: int = 0
     violations: int
     compliance_percentage: float
 

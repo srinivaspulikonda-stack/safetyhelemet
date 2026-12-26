@@ -59,6 +59,7 @@ def get_report_summary(
     total_workers = sum(r.total_workers for r in records)
     total_helmets = sum(r.helmet_count for r in records)
     total_no_helmets = sum(r.no_helmet_count for r in records)
+    total_uncertain = sum(int(getattr(r, "uncertain_count", 0) or 0) for r in records)
     total_violations = sum(1 for r in records if r.no_helmet_count > 0)
 
     image_count = sum(1 for r in records if r.detection_type == DetectionType.IMAGE.value)
@@ -84,6 +85,7 @@ def get_report_summary(
         total_workers=total_workers,
         total_helmet_detections=total_helmets,
         total_no_helmet_detections=total_no_helmets,
+        total_uncertain_detections=total_uncertain,
         total_violations=total_violations,
         safety_compliance_percentage=calculate_compliance(total_helmets, total_workers),
         image_detections=image_count,
@@ -102,7 +104,7 @@ def _aggregate_by_period(
     end_date: Optional[str],
 ) -> PeriodReportResponse:
     buckets: Dict[str, Dict[str, int]] = defaultdict(
-        lambda: {"detections": 0, "workers": 0, "helmets": 0, "no_helmets": 0, "violations": 0}
+        lambda: {"detections": 0, "workers": 0, "helmets": 0, "no_helmets": 0, "uncertain": 0, "violations": 0}
     )
     labels: Dict[str, str] = {}
 
@@ -126,6 +128,7 @@ def _aggregate_by_period(
         b["workers"] += int(rec.total_workers)
         b["helmets"] += int(rec.helmet_count)
         b["no_helmets"] += int(rec.no_helmet_count)
+        b["uncertain"] += int(getattr(rec, "uncertain_count", 0) or 0)
         if rec.no_helmet_count > 0:
             b["violations"] += 1
 
@@ -137,6 +140,7 @@ def _aggregate_by_period(
             total_workers=data["workers"],
             helmet_count=data["helmets"],
             no_helmet_count=data["no_helmets"],
+            uncertain_count=data["uncertain"],
             violations=data["violations"],
             compliance_percentage=calculate_compliance(data["helmets"], data["workers"]),
         )
@@ -181,6 +185,7 @@ def generate_csv_report(
         "Total Workers",
         "Helmet Count",
         "No-Helmet Count",
+        "Uncertain Count",
         "Compliance (%)",
         "Violation Status",
     ])
@@ -193,6 +198,7 @@ def generate_csv_report(
             rec.total_workers,
             rec.helmet_count,
             rec.no_helmet_count,
+            int(getattr(rec, "uncertain_count", 0) or 0),
             f"{float(rec.compliance_percentage):.2f}",
             _sanitize_csv_cell(rec.violation_status),
         ])
@@ -224,6 +230,7 @@ def generate_json_report(
                 "total_workers": rec.total_workers,
                 "helmet_count": rec.helmet_count,
                 "no_helmet_count": rec.no_helmet_count,
+                "uncertain_count": int(getattr(rec, "uncertain_count", 0) or 0),
                 "compliance_percentage": float(rec.compliance_percentage),
                 "violation_status": rec.violation_status,
                 "created_at": rec.created_at.isoformat(),

@@ -121,7 +121,7 @@ export function DashboardPage() {
         <StatCard
           title="No-Helmet Detections"
           value={stats?.total_no_helmet_detections ?? 0}
-          subtitle="Missing PPE"
+          subtitle={`${stats?.total_uncertain_detections ?? 0} uncertain`}
           icon={ShieldAlert}
           accent="red"
         />
@@ -155,6 +155,7 @@ export function DashboardPage() {
           <HelmetPieChart
             helmetCount={stats?.total_helmet_detections ?? 0}
             noHelmetCount={stats?.total_no_helmet_detections ?? 0}
+            uncertainCount={stats?.total_uncertain_detections ?? 0}
           />
         </div>
 

@@ -282,7 +282,7 @@ export function ImageDetectionPage() {
             </div>
           )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-4">
             <StatCard title="Total Workers" value={result.total_workers} icon={Users} accent="navy" />
             <StatCard title="Helmet Count" value={result.helmet_count} icon={HardHat} accent="green" />
             <StatCard
@@ -290,6 +290,13 @@ export function ImageDetectionPage() {
               value={result.no_helmet_count}
               icon={ShieldAlert}
               accent="red"
+            />
+            <StatCard
+              title="Uncertain"
+              value={result.uncertain_count || 0}
+              subtitle="Needs review"
+              icon={AlertTriangle}
+              accent="amber"
             />
             <StatCard
               title="Plates Captured"
@@ -308,7 +315,7 @@ export function ImageDetectionPage() {
               title="Compliance"
               value={`${Number(result.compliance_percentage).toFixed(1)}%`}
               icon={ShieldCheck}
-              accent={result.no_helmet_count > 0 ? 'amber' : 'green'}
+              accent={result.no_helmet_count > 0 || (result.uncertain_count || 0) > 0 ? 'amber' : 'green'}
             />
           </div>
 
@@ -376,6 +383,7 @@ export function ImageDetectionPage() {
                   <thead className="bg-slate-50 text-xs uppercase tracking-wider text-slate-500 border-b border-slate-200">
                     <tr>
                       <th className="px-5 py-3 font-semibold">#</th>
+                      <th className="px-5 py-3 font-semibold">Track ID</th>
                       <th className="px-5 py-3 font-semibold">Label</th>
                       <th className="px-5 py-3 font-semibold">Model Class</th>
                       <th className="px-5 py-3 font-semibold">Confidence</th>
@@ -386,6 +394,9 @@ export function ImageDetectionPage() {
                     {result.detections.map((det, idx) => (
                       <tr key={idx} className="hover:bg-slate-50">
                         <td className="px-5 py-2.5 text-slate-500 font-medium">{idx + 1}</td>
+                        <td className="px-5 py-2.5 text-xs font-mono text-slate-600">
+                          {det.track_id != null ? `#${det.track_id}` : '—'}
+                        </td>
                         <td className="px-5 py-2.5">
                           <StatusBadge value={det.label} />
                         </td>

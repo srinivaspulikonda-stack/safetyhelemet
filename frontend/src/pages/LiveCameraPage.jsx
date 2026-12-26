@@ -89,6 +89,11 @@ export function LiveCameraPage() {
   const [cameraActive, setCameraActive] = useState(false);
   const [sourceMode, setSourceMode] = useState('webcam'); // 'webcam' | 'screen'
   const [starting, setStarting] = useState(false);
+  const [cameraStatus, setCameraStatus] = useState('Detection stopped');
+  const [cameraId, setCameraId] = useState('cam-1');
+  const cameraIdRef = useRef('cam-1');
+  const fpsTimestampsRef = useRef([]);
+  const [activeTracks, setActiveTracks] = useState([]);
   const [devices, setDevices] = useState([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
   const [intervalMs, setIntervalMs] = useState(400);
@@ -99,6 +104,10 @@ export function LiveCameraPage() {
     soundEnabledRef.current = soundEnabled;
     setAlertSoundEnabled(soundEnabled);
   }, [soundEnabled]);
+
+  useEffect(() => {
+    cameraIdRef.current = cameraId.trim() || 'cam-1';
+  }, [cameraId]);
   const [error, setError] = useState('');
   const [violations, setViolations] = useState([]);
   const [violationsLoading, setViolationsLoading] = useState(false);
@@ -115,6 +124,7 @@ export function LiveCameraPage() {
     total_workers: 0,
     helmet_count: 0,
     no_helmet_count: 0,
+    uncertain_count: 0,
     vehicle_count: 0,
     compliance_percentage: 0,
     violation_status: 'No Workers Detected',
@@ -123,6 +133,8 @@ export function LiveCameraPage() {
     cooldown_active: false,
     cooldown_remaining_seconds: 0,
     processing_ms: 0,
+    fps: 0,
+    tracker_type: 'bytetrack',
     frames_sent: 0,
     alerts_triggered: 0,
     vehicles_captured: 0,
@@ -130,7 +142,14 @@ export function LiveCameraPage() {
 
   useEffect(() => {
     modelConfiguredRef.current = Boolean(modelState.status?.model_configured);
-  }, [modelState.status?.model_configured]);
+    if (!cameraActive && !starting) {
+      if (modelState.error) {
+        setCameraStatus('Backend unavailable');
+      } else if (modelState.status && !modelState.status.model_configured) {
+        setCameraStatus('Model unavailable');
+      }
+    }
+  }, [modelState.status, modelState.error, cameraActive, starting]);
 
   const refreshDevices = useCallback(async () => {
     if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
@@ -222,10 +241,16 @@ export function LiveCameraPage() {
 
     const rect = getContainedVideoRect(videoEl);
 
-    // Draw ONLY Helmet (Green) and No Helmet (Red) boxes — never indicate vehicles!
+    // Draw GREEN (Helmet), RED (No Helmet), and YELLOW (Uncertain) boxes with worker track IDs
     (detections || []).forEach((det) => {
-      if (det.label !== 'Helmet' && det.label !== 'No Helmet') return;
-      const color = det.label === 'Helmet' ? '#22c55e' : '#ef4444';
+      if (det.label !== 'Helmet' && det.label !== 'No Helmet' && det.label !== 'Uncertain') return;
+      const color =
+        det.label === 'Helmet'
+          ? '#22c55e'
+          : det.label === 'No Helmet'
+            ? '#ef4444'
+            : '#eab308';
+      const textColor = det.label === 'Uncertain' ? '#0f172a' : '#ffffff';
       const x1 = rect.x + det.nx1 * rect.width;
       const y1 = rect.y + det.ny1 * rect.height;
       const x2 = rect.x + det.nx2 * rect.width;
@@ -238,7 +263,8 @@ export function LiveCameraPage() {
       ctx.lineWidth = 3;
       ctx.strokeRect(x1, y1, boxW, boxH);
 
-      const caption = `${det.label} ${(det.confidence * 100).toFixed(1)}%`;
+      const idPrefix = det.track_id != null ? `#${det.track_id} ` : '';
+      const caption = `${idPrefix}${det.label} ${(det.confidence * 100).toFixed(1)}%`;
       ctx.font = 'bold 12px Inter, system-ui, sans-serif';
       const textWidth = ctx.measureText(caption).width;
       const pillW = textWidth + 12;
@@ -247,12 +273,13 @@ export function LiveCameraPage() {
 
       ctx.fillStyle = color;
       ctx.fillRect(x1, pillY, Math.min(pillW, elemW - x1), pillH);
-      ctx.fillStyle = '#ffffff';
+      ctx.fillStyle = textColor;
       ctx.fillText(caption, x1 + 6, pillY + 15);
     });
   }, []);
 
   const stopCamera = useCallback(() => {
+    const prevSessionId = sessionIdRef.current;
     activeRef.current = false;
     if (timerRef.current) {
       clearTimeout(timerRef.current);
@@ -271,9 +298,15 @@ export function LiveCameraPage() {
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    fpsTimestampsRef.current = [];
+    setActiveTracks([]);
     clearOverlay();
     setCameraActive(false);
     setStarting(false);
+    setCameraStatus('Detection stopped');
+    if (prevSessionId) {
+      detectionService.resetLiveSession(prevSessionId).catch(() => {});
+    }
   }, [clearOverlay]);
 
   useEffect(() => {
@@ -299,6 +332,8 @@ export function LiveCameraPage() {
     // Preview-only mode when trained weights are not configured: never fake detections
     if (!modelConfiguredRef.current) {
       clearOverlay();
+      setActiveTracks([]);
+      setCameraStatus('Model unavailable');
       scheduleNextFrame(1000);
       return;
     }
@@ -337,11 +372,26 @@ export function LiveCameraPage() {
       const data = await detectionService.detectLiveFrame(
         blob,
         sessionIdRef.current,
-        controller.signal
+        controller.signal,
+        cameraIdRef.current
       );
       if (!activeRef.current) return;
 
-      drawBoxes(data.detections || [], video);
+      const nowMs = performance.now();
+      const tsList = fpsTimestampsRef.current;
+      tsList.push(nowMs);
+      while (tsList.length > 15) tsList.shift();
+      const rollingFps =
+        tsList.length >= 2
+          ? Number((((tsList.length - 1) * 1000) / Math.max(1, tsList[tsList.length - 1] - tsList[0])).toFixed(1))
+          : Number(data.fps_estimate || 0);
+
+      const dets = data.detections || [];
+      drawBoxes(dets, video);
+      setActiveTracks(dets);
+      setCameraStatus('Detection running');
+
+      // Only beep on confirmed No Helmet — never on Uncertain
       if (data.no_helmet_count > 0 && soundEnabledRef.current) {
         playViolationBeep({ cooldownMs: 2500 });
       }
@@ -361,6 +411,7 @@ export function LiveCameraPage() {
         total_workers: data.total_workers,
         helmet_count: data.helmet_count,
         no_helmet_count: data.no_helmet_count,
+        uncertain_count: data.uncertain_count || 0,
         vehicle_count: data.vehicle_count || 0,
         compliance_percentage: data.compliance_percentage,
         violation_status: data.violation_status,
@@ -369,6 +420,8 @@ export function LiveCameraPage() {
         cooldown_active: data.cooldown_active,
         cooldown_remaining_seconds: data.cooldown_remaining_seconds || 0,
         processing_ms: data.processing_ms || 0,
+        fps: rollingFps,
+        tracker_type: data.tracker_type || 'bytetrack',
         frames_sent: prev.frames_sent + 1,
         alerts_triggered: prev.alerts_triggered + (data.alert_created ? 1 : 0),
         vehicles_captured: prev.vehicles_captured + (data.captured_vehicles?.length || 0),
@@ -379,7 +432,10 @@ export function LiveCameraPage() {
         setError(msg);
         if (err?.response?.status === 503) {
           modelConfiguredRef.current = false;
+          setCameraStatus('Model unavailable');
           modelState.refresh();
+        } else if (!err?.response) {
+          setCameraStatus('Backend unavailable');
         }
       }
     } finally {
@@ -389,7 +445,7 @@ export function LiveCameraPage() {
         scheduleNextFrame(intervalMs);
       }
     }
-  }, [clearOverlay, drawBoxes, intervalMs, loadViolations, modelState, scheduleNextFrame]);
+  }, [clearOverlay, drawBoxes, intervalMs, loadVehicleCaptures, loadViolations, modelState, scheduleNextFrame]);
 
   const attachAndStartStream = useCallback(
     async (stream, mode) => {
@@ -409,10 +465,13 @@ export function LiveCameraPage() {
         await videoRef.current.play();
       }
 
+      fpsTimestampsRef.current = [];
+      setActiveTracks([]);
       setStats({
         total_workers: 0,
         helmet_count: 0,
         no_helmet_count: 0,
+        uncertain_count: 0,
         vehicle_count: 0,
         compliance_percentage: 0,
         violation_status: 'No Workers Detected',
@@ -421,6 +480,8 @@ export function LiveCameraPage() {
         cooldown_active: false,
         cooldown_remaining_seconds: 0,
         processing_ms: 0,
+        fps: 0,
+        tracker_type: modelState.status?.tracker_type || 'bytetrack',
         frames_sent: 0,
         alerts_triggered: 0,
         vehicles_captured: 0,
@@ -428,18 +489,20 @@ export function LiveCameraPage() {
 
       activeRef.current = true;
       setCameraActive(true);
+      setCameraStatus(modelConfiguredRef.current ? 'Camera connected' : 'Model unavailable');
       if (mode === 'webcam') {
         refreshDevices();
       }
       scheduleNextFrame(300);
     },
-    [refreshDevices, scheduleNextFrame, stopCamera]
+    [modelState.status?.tracker_type, refreshDevices, scheduleNextFrame, stopCamera]
   );
 
   const startCamera = async () => {
     setError('');
     unlockAlertAudio();
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setCameraStatus('Camera unavailable');
       setError(
         'Webcam API is unavailable in this browser or context. Use http://localhost:5173 or HTTPS in a modern browser.'
       );
@@ -447,6 +510,7 @@ export function LiveCameraPage() {
     }
 
     setStarting(true);
+    setCameraStatus('Waiting for camera permission');
     try {
       const candidates = [];
       if (selectedDeviceId) {
@@ -480,6 +544,7 @@ export function LiveCameraPage() {
 
       await attachAndStartStream(stream, 'webcam');
     } catch (err) {
+      setCameraStatus('Camera unavailable');
       if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
         setError(
           'Camera permission was denied. Click the camera icon in your browser address bar and allow access, then click Start Camera again.'
@@ -608,6 +673,26 @@ export function LiveCameraPage() {
         </div>
       )}
 
+      {stats.uncertain_count > 0 && !stats.warning_active && cameraActive && (
+        <div className="rounded-xl border-2 border-amber-400 bg-amber-50 text-amber-950 px-5 py-3.5 shadow-sm flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <AlertTriangle className="h-6 w-6 text-amber-600 shrink-0" />
+            <div>
+              <p className="text-sm font-bold">
+                Uncertain Detection — Insufficient Evidence
+              </p>
+              <p className="text-xs text-amber-900/90 mt-0.5">
+                {stats.uncertain_count} tracked worker(s) could not be confirmed as Helmet or No Helmet.
+                No green compliance indicator or violation alert is generated until evidence is clear.
+              </p>
+            </div>
+          </div>
+          <span className="px-3 py-1 rounded-full bg-amber-200 text-amber-950 text-xs font-bold">
+            {stats.uncertain_count} Uncertain
+          </span>
+        </div>
+      )}
+
       {/* Controls */}
       <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-3">
@@ -644,29 +729,29 @@ export function LiveCameraPage() {
 
           <span
             className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold border ${
-              cameraActive
-                ? isModelReady
-                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                  : 'bg-amber-50 text-amber-800 border-amber-200'
-                : 'bg-slate-100 text-slate-600 border-slate-200'
+              cameraStatus === 'Detection running' || cameraStatus === 'Camera connected'
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                : cameraStatus === 'Waiting for camera permission' || cameraStatus === 'Model unavailable'
+                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                  : cameraStatus === 'Camera unavailable' || cameraStatus === 'Backend unavailable'
+                    ? 'bg-red-50 text-red-700 border-red-200'
+                    : 'bg-slate-100 text-slate-600 border-slate-200'
             }`}
           >
             <span
               className={`h-2 w-2 rounded-full ${
-                cameraActive
-                  ? isModelReady
-                    ? 'bg-emerald-500 animate-ping'
-                    : 'bg-amber-500'
-                  : 'bg-slate-400'
+                cameraStatus === 'Detection running'
+                  ? 'bg-emerald-500 animate-ping'
+                  : cameraStatus === 'Camera connected'
+                    ? 'bg-emerald-500'
+                    : cameraStatus === 'Waiting for camera permission' || cameraStatus === 'Model unavailable'
+                      ? 'bg-amber-500'
+                      : cameraStatus === 'Camera unavailable' || cameraStatus === 'Backend unavailable'
+                        ? 'bg-red-500'
+                        : 'bg-slate-400'
               }`}
             />
-            {cameraActive
-              ? isModelReady
-                ? sourceMode === 'screen'
-                  ? 'Live Screen Detection Active'
-                  : 'Live AI Detection Active'
-                : 'Preview Only (Model Missing)'
-              : 'Camera Stopped'}
+            {cameraStatus}
           </span>
         </div>
 
@@ -698,6 +783,22 @@ export function LiveCameraPage() {
             >
               <RefreshCw className="h-3.5 w-3.5" />
             </button>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <label htmlFor="live-camera-id" className="text-xs font-semibold text-slate-600">
+              Cam ID:
+            </label>
+            <input
+              id="live-camera-id"
+              type="text"
+              value={cameraId}
+              onChange={(e) => setCameraId(e.target.value)}
+              disabled={cameraActive}
+              maxLength={32}
+              className="w-24 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-orange-500 disabled:opacity-60"
+              placeholder="cam-1"
+            />
           </div>
 
           <div className="flex items-center gap-2">
@@ -787,46 +888,86 @@ export function LiveCameraPage() {
           <div className="mt-3 flex flex-wrap items-center justify-between text-xs text-slate-500 gap-2">
             <div className="flex flex-wrap items-center gap-4">
               <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700">
-                <span className="h-3 w-3 rounded-sm bg-emerald-500" /> Helmet (Green Box)
+                <span className="h-3 w-3 rounded-sm bg-emerald-500" /> Helmet (Green)
               </span>
               <span className="inline-flex items-center gap-1.5 font-medium text-red-700">
-                <span className="h-3 w-3 rounded-sm bg-red-500" /> No Helmet (Red Box)
+                <span className="h-3 w-3 rounded-sm bg-red-500" /> No Helmet (Red)
+              </span>
+              <span className="inline-flex items-center gap-1.5 font-medium text-amber-700">
+                <span className="h-3 w-3 rounded-sm bg-yellow-500" /> Uncertain (Yellow)
               </span>
             </div>
             <span>
-              Frames analyzed: {stats.frames_sent} • Inference: {stats.processing_ms} ms
+              FPS: <strong className="text-slate-700">{Number(stats.fps || 0).toFixed(1)}</strong> • Latency:{' '}
+              <strong className="text-slate-700">{stats.processing_ms} ms</strong> • Tracker:{' '}
+              <strong className="text-slate-700 uppercase">{stats.tracker_type}</strong> • Frames: {stats.frames_sent}
             </span>
           </div>
+
+          {activeTracks.length > 0 && (
+            <div className="mt-4 pt-3 border-t border-slate-100 overflow-x-auto">
+              <table className="w-full text-xs text-left">
+                <thead className="text-[11px] uppercase tracking-wider text-slate-400">
+                  <tr>
+                    <th className="py-1.5 pr-3">Track ID</th>
+                    <th className="py-1.5 pr-3">Status</th>
+                    <th className="py-1.5 pr-3">Confidence</th>
+                    <th className="py-1.5 pr-3">Votes</th>
+                    <th className="py-1.5">Track State</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {activeTracks.map((det, idx) => (
+                    <tr key={`${det.track_id ?? idx}`}>
+                      <td className="py-1.5 pr-3 font-mono font-bold text-slate-800">
+                        {det.track_id != null ? `#${det.track_id}` : '—'}
+                      </td>
+                      <td className="py-1.5 pr-3">
+                        <StatusBadge value={det.label} />
+                      </td>
+                      <td className="py-1.5 pr-3 font-semibold text-slate-700">
+                        {(det.confidence * 100).toFixed(1)}%
+                      </td>
+                      <td className="py-1.5 pr-3 text-slate-500">{det.vote_count ?? 1}</td>
+                      <td className="py-1.5 text-slate-500 capitalize">
+                        {det.conflict ? 'conflict' : det.track_state || 'active'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-1 gap-4 content-start">
+        <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-1 gap-4 content-start">
           <StatCard
             title="Workers In Frame"
             value={stats.total_workers}
-            subtitle="Live current frame count"
+            subtitle={`FPS: ${Number(stats.fps || 0).toFixed(1)} • ${stats.processing_ms} ms`}
             icon={Users}
             accent="navy"
           />
           <StatCard
             title="Helmet Count"
             value={stats.helmet_count}
-            subtitle="Green bounding boxes"
+            subtitle="Confirmed green boxes"
             icon={HardHat}
             accent="green"
           />
           <StatCard
             title="No-Helmet Count"
             value={stats.no_helmet_count}
-            subtitle={`${stats.alerts_triggered} violation(s) saved this session`}
+            subtitle={`${stats.alerts_triggered} violation(s) saved`}
             icon={ShieldAlert}
             accent="red"
           />
           <StatCard
-            title="Plates Captured"
-            value={stats.vehicles_captured}
-            subtitle="Saved for fine filing"
-            icon={CreditCard}
-            accent="navy"
+            title="Uncertain Count"
+            value={stats.uncertain_count}
+            subtitle="Yellow — insufficient evidence"
+            icon={AlertTriangle}
+            accent="amber"
           />
           <StatCard
             title="Frame Compliance"
@@ -834,10 +975,27 @@ export function LiveCameraPage() {
             subtitle={
               stats.cooldown_active
                 ? `Cooldown: ${stats.cooldown_remaining_seconds}s remaining`
-                : 'Auto-logging ready'
+                : stats.uncertain_count > 0
+                  ? 'Uncertain excluded from safe'
+                  : 'Auto-logging ready'
             }
             icon={ShieldCheck}
-            accent={stats.no_helmet_count > 0 ? 'amber' : 'green'}
+            accent={
+              stats.no_helmet_count > 0
+                ? 'red'
+                : stats.uncertain_count > 0
+                  ? 'amber'
+                  : stats.helmet_count > 0
+                    ? 'green'
+                    : 'navy'
+            }
+          />
+          <StatCard
+            title="Plates Captured"
+            value={stats.vehicles_captured}
+            subtitle="Saved for fine filing"
+            icon={CreditCard}
+            accent="navy"
           />
         </div>
       </div>

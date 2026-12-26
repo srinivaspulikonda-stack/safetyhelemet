@@ -25,15 +25,24 @@ export const detectionService = {
     });
     return data;
   },
-  async detectLiveFrame(blob, sessionId, signal) {
+  async detectLiveFrame(blob, sessionId, signal, cameraId) {
     const formData = new FormData();
     formData.append('file', blob, 'frame.jpg');
     formData.append('session_id', sessionId);
+    if (cameraId) formData.append('camera_id', cameraId);
     const { data } = await api.post('/detection/live', formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
       timeout: 15000,
       signal,
     });
+    return data;
+  },
+  async resetLiveSession(sessionId) {
+    const { data } = await api.post('/detection/live/reset', { session_id: sessionId });
+    return data;
+  },
+  async getEvents(params) {
+    const { data } = await api.get('/detection/events', { params });
     return data;
   },
   async getHistory(params) {

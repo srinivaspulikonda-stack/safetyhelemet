@@ -18,17 +18,26 @@ class ModelStatusResponse(BaseModel):
     load_error: Optional[str] = None
     message: str
     instructions: List[str] = Field(default_factory=list)
+    secondary_model_configured: bool = False
+    secondary_model_path: str = "backend/models/hardhat_s.pt"
+    enable_secondary_ensemble: bool = False
+    tracker_type: str = "bytetrack"
+    classification_thresholds: Dict[str, object] = Field(default_factory=dict)
+    recommended_live_interval_ms: int = 400
+    enable_plate_features: bool = True
     vehicle_model_configured: bool = False
     vehicle_model_path: str = "backend/models/yolov8n.pt"
     vehicle_classes: List[str] = Field(default_factory=list)
     plate_model_configured: bool = False
     plate_model_path: str = "backend/models/plate_detector.pt"
     ocr_available: bool = False
+    ocr_status: str = "unavailable"
 
 
 class BoundingBoxDetection(BaseModel):
     label: str
     raw_class: str
+    raw_label: Optional[str] = None
     confidence: float
     x1: float
     y1: float
@@ -39,6 +48,9 @@ class BoundingBoxDetection(BaseModel):
     nx2: float
     ny2: float
     track_id: Optional[int] = None
+    conflict: bool = False
+    vote_count: int = 1
+    track_state: Optional[str] = None
 
 
 class AlertSummary(BaseModel):
@@ -56,6 +68,7 @@ class ImageDetectionResponse(BaseModel):
     total_workers: int
     helmet_count: int
     no_helmet_count: int
+    uncertain_count: int = 0
     average_confidence: float
     compliance_percentage: float
     violation_status: str
@@ -76,14 +89,17 @@ class VideoDetectionResponse(BaseModel):
     total_workers: int
     helmet_count: int
     no_helmet_count: int
+    uncertain_count: int = 0
     frame_detections_total: int
     helmet_frame_detections: int
     no_helmet_frame_detections: int
+    uncertain_frame_detections: int = 0
     peak_workers_in_frame: int
     peak_no_helmet_in_frame: int
     average_confidence: float
     compliance_percentage: float
     violation_status: str
+    tracker_type: str = "bytetrack"
     total_frames: int
     frames_processed: int
     frame_skip: int
@@ -103,12 +119,16 @@ class VideoDetectionResponse(BaseModel):
 
 class LiveDetectionResponse(BaseModel):
     session_id: str
+    camera_id: Optional[str] = None
     total_workers: int
     helmet_count: int
     no_helmet_count: int
+    uncertain_count: int = 0
+    confirmed_no_helmet_count: int = 0
     average_confidence: float
     compliance_percentage: float
     violation_status: str
+    tracker_type: str = "bytetrack"
     detections: List[BoundingBoxDetection]
     vehicle_count: int = 0
     vehicle_detections: List[BoundingBoxDetection] = Field(default_factory=list)
@@ -126,6 +146,41 @@ class LiveDetectionResponse(BaseModel):
     frame_width: int
     frame_height: int
     processing_ms: float
+    fps_estimate: float = 0.0
+
+
+class LiveSessionResetRequest(BaseModel):
+    session_id: str = Field(..., min_length=1, max_length=64)
+
+
+class LiveSessionResetResponse(BaseModel):
+    session_id: str
+    cleared: bool
+
+
+class DetectionEventItem(BaseModel):
+    id: int
+    detection_id: int
+    alert_id: Optional[int] = None
+    camera_id: Optional[str] = None
+    track_id: Optional[int] = None
+    detection_class: str
+    confidence: float
+    bbox_x1: float
+    bbox_y1: float
+    bbox_x2: float
+    bbox_y2: float
+    event_status: str
+    violation_status: str
+    created_at: datetime
+
+
+class PaginatedEventsResponse(BaseModel):
+    items: List[DetectionEventItem]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
 
 
 class DetectionRecordItem(BaseModel):
@@ -134,6 +189,7 @@ class DetectionRecordItem(BaseModel):
     total_workers: int
     helmet_count: int
     no_helmet_count: int
+    uncertain_count: int = 0
     compliance_percentage: float
     violation_status: str
     original_file_path: Optional[str] = None

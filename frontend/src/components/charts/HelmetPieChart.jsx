@@ -4,8 +4,8 @@ import { PieChart } from 'lucide-react';
 
 ChartJS.register(ArcElement, Tooltip, Legend);
 
-export function HelmetPieChart({ helmetCount = 0, noHelmetCount = 0 }) {
-  const total = helmetCount + noHelmetCount;
+export function HelmetPieChart({ helmetCount = 0, noHelmetCount = 0, uncertainCount = 0 }) {
+  const total = helmetCount + noHelmetCount + uncertainCount;
 
   if (total === 0) {
     return (
@@ -13,19 +13,24 @@ export function HelmetPieChart({ helmetCount = 0, noHelmetCount = 0 }) {
         <PieChart className="h-9 w-9 text-slate-300" />
         <p className="text-sm font-medium text-slate-500">No detection data yet</p>
         <p className="text-xs text-slate-400 text-center max-w-xs">
-          Helmet vs No-Helmet distribution appears after real detections are stored.
+          Helmet vs No-Helmet vs Uncertain distribution appears after real detections are stored.
         </p>
       </div>
     );
   }
 
+  const labels = uncertainCount > 0 ? ['Helmet', 'No Helmet', 'Uncertain'] : ['Helmet', 'No Helmet'];
+  const values = uncertainCount > 0 ? [helmetCount, noHelmetCount, uncertainCount] : [helmetCount, noHelmetCount];
+  const bgColors = uncertainCount > 0 ? ['#16a34a', '#dc2626', '#eab308'] : ['#16a34a', '#dc2626'];
+  const hoverColors = uncertainCount > 0 ? ['#15803d', '#b91c1c', '#ca8a04'] : ['#15803d', '#b91c1c'];
+
   const data = {
-    labels: ['Helmet', 'No Helmet'],
+    labels,
     datasets: [
       {
-        data: [helmetCount, noHelmetCount],
-        backgroundColor: ['#16a34a', '#dc2626'],
-        hoverBackgroundColor: ['#15803d', '#b91c1c'],
+        data: values,
+        backgroundColor: bgColors,
+        hoverBackgroundColor: hoverColors,
         borderColor: '#ffffff',
         borderWidth: 3,
       },

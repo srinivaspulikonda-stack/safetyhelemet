@@ -55,7 +55,7 @@ def _mock_ready_model(monkeypatch, predictor):
     monkeypatch.setattr(
         helmet_detector,
         "predict_frame",
-        lambda frame, imgsz=None: predictor(frame),
+        lambda frame, imgsz=None, for_tracking=False: predictor(frame),
     )
 
 
@@ -188,7 +188,7 @@ def test_live_detection_cooldown_and_alert_status_transitions(test_env, auth_hea
         ],
     )
 
-    # Frame 1 starts confirmation streak (prevents 1-frame flicker false alert)
+    # Frame 1 & Frame 2 build confirmation streak (default live_violation_confirm_frames=3)
     f0 = client.post(
         "/api/detection/live",
         headers=auth_headers,
@@ -197,8 +197,23 @@ def test_live_detection_cooldown_and_alert_status_transitions(test_env, auth_hea
     )
     assert f0.status_code == 200
     assert f0.json()["alert_created"] is False
+    # Frame 1 has only 1 observation (< track_min_observations=2), so it is Uncertain, never Compliant!
+    assert f0.json()["violation_status"] == "Uncertain"
+    assert f0.json()["uncertain_count"] == 1
+    assert f0.json()["warning_active"] is False
 
-    # Frame 2 confirms sustained No-Helmet violation -> creates record & alert
+    f_mid = client.post(
+        "/api/detection/live",
+        headers=auth_headers,
+        files={"file": ("frame.jpg", io.BytesIO(frame_bytes), "image/jpeg")},
+        data={"session_id": "cam-session-1"},
+    )
+    assert f_mid.status_code == 200
+    assert f_mid.json()["alert_created"] is False
+    assert f_mid.json()["no_helmet_count"] == 1
+    assert f_mid.json()["warning_active"] is True
+
+    # Frame 3 confirms sustained No-Helmet violation -> creates record & alert
     f1 = client.post(
         "/api/detection/live",
         headers=auth_headers,
@@ -211,6 +226,7 @@ def test_live_detection_cooldown_and_alert_status_transitions(test_env, auth_hea
     assert j1["alert_created"] is True
     assert j1["record_saved"] is True
     assert j1["vehicle_detections"] == []
+    assert j1["confirmed_no_helmet_count"] == 1
     alert_id = j1["alert"]["id"]
 
     # Immediate second frame hits cooldown -> still warns live, but NO duplicate alert/record!

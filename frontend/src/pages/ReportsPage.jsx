@@ -266,6 +266,7 @@ export function ReportsPage() {
               <HelmetPieChart
                 helmetCount={summary?.total_helmet_detections ?? 0}
                 noHelmetCount={summary?.total_no_helmet_detections ?? 0}
+                uncertainCount={summary?.total_uncertain_detections ?? 0}
               />
             </div>
 

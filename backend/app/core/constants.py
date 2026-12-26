@@ -12,6 +12,7 @@ class DetectionType(str, Enum):
 class ViolationStatus(str, Enum):
     COMPLIANT = "Compliant"
     VIOLATION = "Violation"
+    UNCERTAIN = "Uncertain"
     NO_WORKERS = "No Workers Detected"
 
 
@@ -25,10 +26,15 @@ ALERT_MESSAGE = "WARNING: Worker detected without a safety helmet."
 
 LABEL_HELMET = "Helmet"
 LABEL_NO_HELMET = "No Helmet"
+LABEL_UNCERTAIN = "Uncertain"
 
-# OpenCV BGR bounding box colors (Green for Helmet, Red for No Helmet, Blue for Vehicle)
+TRACKER_BYTETRACK = "bytetrack"
+TRACKER_IOU = "iou"
+
+# OpenCV BGR bounding box colors (Green=Helmet, Red=No Helmet, Yellow=Uncertain, Blue=Vehicle)
 COLOR_HELMET_BGR = (94, 197, 34)       # #22C55E
 COLOR_NO_HELMET_BGR = (68, 68, 239)    # #EF4444
+COLOR_UNCERTAIN_BGR = (8, 179, 234)    # #EAB308
 COLOR_VEHICLE_BGR = (246, 130, 59)     # #3B82F6
 
 # Standard COCO vehicle class IDs for YOLOv8n vehicle detection
@@ -59,7 +65,6 @@ DEFAULT_HELMET_ALIASES = {
     "safety_helmet",
     "with_helmet",
     "wearing_helmet",
-    "hat",
     "helmet_on",
     "worker_helmet",
 }

@@ -8,6 +8,7 @@ class DailyViolationPoint(BaseModel):
     date: str
     helmet_count: int
     no_helmet_count: int
+    uncertain_count: int = 0
     total_workers: int
     violations: int
 
@@ -19,6 +20,7 @@ class WeeklyStatPoint(BaseModel):
     detections: int
     helmet_count: int
     no_helmet_count: int
+    uncertain_count: int = 0
     total_workers: int
     compliance_percentage: float
 
@@ -28,6 +30,7 @@ class DashboardStatisticsResponse(BaseModel):
     total_workers_detected: int
     total_helmet_detections: int
     total_no_helmet_detections: int
+    total_uncertain_detections: int = 0
     total_safety_violations: int
     pending_alerts_count: int
     safety_compliance_percentage: float
@@ -41,6 +44,7 @@ class RecentDetectionItem(BaseModel):
     total_workers: int
     helmet_count: int
     no_helmet_count: int
+    uncertain_count: int = 0
     compliance_percentage: float
     violation_status: str
     processed_image_url: Optional[str] = None

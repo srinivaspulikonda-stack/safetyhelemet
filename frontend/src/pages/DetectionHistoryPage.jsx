@@ -204,6 +204,7 @@ export function DetectionHistoryPage() {
           <option value="All">All Statuses</option>
           <option value="Compliant">Compliant</option>
           <option value="Violation">Violation</option>
+          <option value="Uncertain">Uncertain</option>
           <option value="No Workers Detected">No Workers Detected</option>
         </select>
 
@@ -463,7 +464,7 @@ export function DetectionHistoryPage() {
                       )}
                     </div>
 
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
                       <div className="rounded-lg bg-slate-50 p-3 border border-slate-200">
                         <p className="text-slate-500">Total Workers</p>
                         <p className="text-lg font-bold text-slate-900">{detail.total_workers}</p>
@@ -475,6 +476,10 @@ export function DetectionHistoryPage() {
                       <div className="rounded-lg bg-red-50 p-3 border border-red-200">
                         <p className="text-red-700">No Helmet</p>
                         <p className="text-lg font-bold text-red-800">{detail.no_helmet_count}</p>
+                      </div>
+                      <div className="rounded-lg bg-amber-50 p-3 border border-amber-200">
+                        <p className="text-amber-700">Uncertain</p>
+                        <p className="text-lg font-bold text-amber-800">{detail.uncertain_count || 0}</p>
                       </div>
                       <div className="rounded-lg bg-slate-50 p-3 border border-slate-200">
                         <p className="text-slate-500">Compliance</p>

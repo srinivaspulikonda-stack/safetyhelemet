@@ -21,11 +21,18 @@ from app.services.storage import db_path_to_api_url, safe_delete_db_file
 
 
 class LiveCooldownTracker:
-    """Prevents flooding duplicate alerts and records during live webcam streaming."""
+    """Prevents flooding duplicate alerts and records during live webcam streaming.
+
+    Supports both:
+    - Per-worker `(session_key, track_id)` deduplication so Worker #2 without a helmet is
+      not suppressed by Worker #1's cooldown while Worker #1 does not re-alert every frame.
+    - Session-level record interval throttling so PostgreSQL is never flooded with frames.
+    """
 
     def __init__(self, ttl_seconds: float = 3600.0) -> None:
         self._lock = threading.Lock()
         self._sessions: Dict[str, Dict[str, float]] = {}
+        self._track_alerts: Dict[str, float] = {}
         self._ttl_seconds = ttl_seconds
 
     def _prune_locked(self, now: float) -> None:
@@ -36,6 +43,13 @@ class LiveCooldownTracker:
         ]
         for key in stale:
             del self._sessions[key]
+        stale_tracks = [
+            tkey
+            for tkey, ts in self._track_alerts.items()
+            if now - ts > self._ttl_seconds
+        ]
+        for tkey in stale_tracks:
+            del self._track_alerts[tkey]
 
     def evaluate(
         self,
@@ -45,6 +59,7 @@ class LiveCooldownTracker:
         has_detections: bool,
         alert_cooldown_seconds: float,
         record_interval_seconds: float,
+        violating_track_ids: Optional[List[int]] = None,
     ) -> Tuple[bool, bool, bool, int]:
         """Determine whether to persist a record and/or alert for this frame.
 
@@ -67,10 +82,46 @@ class LiveCooldownTracker:
 
             last_alert = state["last_alert"]
             elapsed_alert = (now - last_alert) if last_alert > 0 else float("inf")
-            cooldown_active = elapsed_alert < alert_cooldown_seconds
-            remaining = max(0, int(math.ceil(alert_cooldown_seconds - elapsed_alert))) if cooldown_active else 0
+            session_cooldown_active = elapsed_alert < alert_cooldown_seconds
+            session_remaining = (
+                max(0, int(math.ceil(alert_cooldown_seconds - elapsed_alert)))
+                if session_cooldown_active
+                else 0
+            )
 
-            if has_violation and not cooldown_active:
+            # Per-worker cooldown evaluation when track IDs are provided
+            if has_violation and violating_track_ids is not None and len(violating_track_ids) > 0:
+                new_alert_tracks: List[int] = []
+                min_track_remaining: Optional[int] = None
+                for tid in violating_track_ids:
+                    tkey = f"{session_key}:t{tid}"
+                    t_last = self._track_alerts.get(tkey, 0.0)
+                    t_elapsed = (now - t_last) if t_last > 0 else float("inf")
+                    if t_elapsed >= alert_cooldown_seconds:
+                        new_alert_tracks.append(tid)
+                    else:
+                        rem = max(0, int(math.ceil(alert_cooldown_seconds - t_elapsed)))
+                        min_track_remaining = rem if min_track_remaining is None else min(min_track_remaining, rem)
+
+                if new_alert_tracks:
+                    for tid in new_alert_tracks:
+                        self._track_alerts[f"{session_key}:t{tid}"] = now
+                    state["last_alert"] = now
+                    state["last_record"] = now
+                    state["has_recorded_detection"] = 1.0
+                    return True, True, False, 0
+
+                cooldown_active = True
+                remaining = min_track_remaining if min_track_remaining is not None else session_remaining
+                if has_detections:
+                    elapsed_record = (now - state["last_record"]) if state["last_record"] > 0 else float("inf")
+                    if state["has_recorded_detection"] == 0.0 or elapsed_record >= record_interval_seconds:
+                        state["last_record"] = now
+                        state["has_recorded_detection"] = 1.0
+                        return True, False, cooldown_active, remaining
+                return False, False, cooldown_active, remaining
+
+            if has_violation and not session_cooldown_active:
                 state["last_alert"] = now
                 state["last_record"] = now
                 state["has_recorded_detection"] = 1.0
@@ -81,13 +132,21 @@ class LiveCooldownTracker:
                 if state["has_recorded_detection"] == 0.0 or elapsed_record >= record_interval_seconds:
                     state["last_record"] = now
                     state["has_recorded_detection"] = 1.0
-                    return True, False, has_violation and cooldown_active, remaining
+                    return True, False, has_violation and session_cooldown_active, session_remaining
 
-            return False, False, has_violation and cooldown_active, remaining
+            return False, False, has_violation and session_cooldown_active, session_remaining
+
+    def clear_session(self, session_key: str) -> None:
+        prefix = f"{session_key}:t"
+        with self._lock:
+            self._sessions.pop(session_key, None)
+            for tkey in [k for k in self._track_alerts if k.startswith(prefix)]:
+                del self._track_alerts[tkey]
 
     def clear(self) -> None:
         with self._lock:
             self._sessions.clear()
+            self._track_alerts.clear()
 
 
 live_cooldown_tracker = LiveCooldownTracker()

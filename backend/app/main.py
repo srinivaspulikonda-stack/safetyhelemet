@@ -3,11 +3,14 @@
 from contextlib import asynccontextmanager
 import logging
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text
+from sqlalchemy.orm import Session
 
 from app.api import alerts, auth, dashboard, detection, files, reports, vehicles
 from app.core.config import get_settings
+from app.database.connection import get_db
 from app.services.storage import ensure_storage_dirs
 
 logging.basicConfig(
@@ -34,7 +37,7 @@ def create_app() -> FastAPI:
         version="1.0.0",
         description=(
             "Real-time safety helmet detection and monitoring API powered by "
-            "YOLOv8, OpenCV, FastAPI, SQLAlchemy ORM, and MySQL."
+            "Ultralytics YOLO, OpenCV, FastAPI, SQLAlchemy ORM, and Supabase PostgreSQL."
         ),
         lifespan=lifespan,
     )
@@ -58,8 +61,18 @@ def create_app() -> FastAPI:
     app.include_router(files.router, prefix=prefix)
 
     @app.get(f"{prefix}/health", tags=["Health"])
-    def health_check():
-        return {"status": "ok", "service": settings.app_name}
+    def health_check(db: Session = Depends(get_db)):
+        try:
+            db.execute(text("SELECT 1"))
+            db_status = "connected"
+        except Exception:
+            # Never leak credentials or driver tracebacks on public health endpoints
+            db_status = "unavailable"
+        return {
+            "status": "ok",
+            "service": settings.app_name,
+            "database": db_status,
+        }
 
     return app
 

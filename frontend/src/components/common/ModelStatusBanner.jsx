@@ -19,19 +19,23 @@ export function ModelStatusBanner({ status, loading, onRefresh, compact = false 
         <div className="flex items-center gap-2.5 text-emerald-900">
           <CheckCircle2 className="h-5 w-5 text-emerald-600 shrink-0" />
           <div className="text-sm">
-            <span className="font-semibold">YOLOv8 Model Active</span>
+            <span className="font-semibold">YOLO Model Active</span>
             <span className="text-emerald-700 ml-2">
               {status.model_path} • {status.device.toUpperCase()}
+              {status.tracker_type && <> • Tracker: {status.tracker_type}</>}
               {status.mapped_helmet_classes?.length > 0 && (
                 <>
                   {' '}
                   • Classes: {[...status.mapped_helmet_classes, ...status.mapped_no_helmet_classes].join(', ')}
                 </>
               )}
-              {status.plate_model_configured && (
+              {status.enable_plate_features !== false && (
                 <>
                   {' '}
-                  • Plate Capture Ready{status.ocr_available ? ' + OCR' : ''}
+                  • Plates:{' '}
+                  {status.plate_model_configured ? 'Ready' : 'Not Configured'}
+                  {' / OCR: '}
+                  {status.ocr_available ? 'Ready' : 'Unavailable'}
                 </>
               )}
             </span>

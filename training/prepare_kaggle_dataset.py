@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import hashlib
+import json
 from pathlib import Path
 import random
 import re
@@ -26,6 +28,11 @@ import xml.etree.ElementTree as ET
 from typing import Dict, List, Optional, Tuple
 
 import yaml
+
+try:
+    import cv2
+except ImportError:
+    cv2 = None
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
@@ -252,6 +259,123 @@ def _find_matching_image(stem: str, image_index: Dict[str, Path]) -> Optional[Pa
     return image_index.get(stem)
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _is_readable_image(path: Path) -> bool:
+    if path.stat().st_size == 0:
+        return False
+    if cv2 is None:
+        return True
+    img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    return img is not None and img.size > 0
+
+
+def _unique_dest_stem(img_path: Path, seen_stems: set[str]) -> str:
+    stem = img_path.stem
+    if stem not in seen_stems:
+        seen_stems.add(stem)
+        return stem
+    short_hash = _sha256_file(img_path)[:8]
+    candidate = f"{stem}_{short_hash}"
+    counter = 1
+    while candidate in seen_stems:
+        candidate = f"{stem}_{short_hash}_{counter}"
+        counter += 1
+    seen_stems.add(candidate)
+    return candidate
+
+
+def _audit_output_dataset(output_dir: Path) -> Dict:
+    """Audit prepared dataset for duplicates, cross-split leakage, corruption, missing labels, and skew."""
+    hashes_by_split: Dict[str, Dict[str, List[str]]] = {"train": {}, "val": {}, "test": {}}
+    audit: Dict = {
+        "splits": {},
+        "corrupted_images": [],
+        "missing_labels": [],
+        "exact_duplicates_within_split": 0,
+        "cross_split_leakage_hashes": [],
+        "warnings": [],
+    }
+    total_h = 0
+    total_nh = 0
+    for split in ("train", "val", "test"):
+        img_dir = output_dir / "images" / split
+        lbl_dir = output_dir / "labels" / split
+        imgs = sorted(p for p in img_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS) if img_dir.is_dir() else []
+        h_boxes = 0
+        nh_boxes = 0
+        split_dups = 0
+        for img_path in imgs:
+            if not _is_readable_image(img_path):
+                audit["corrupted_images"].append(f"{split}/{img_path.name}")
+                continue
+            digest = _sha256_file(img_path)
+            if digest in hashes_by_split[split]:
+                split_dups += 1
+            hashes_by_split[split].setdefault(digest, []).append(img_path.name)
+
+            lbl_path = lbl_dir / f"{img_path.stem}.txt"
+            if not lbl_path.is_file():
+                audit["missing_labels"].append(f"{split}/{img_path.name}")
+                continue
+            for line in lbl_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.strip().split()
+                if len(parts) < 5:
+                    continue
+                if parts[0] == "0":
+                    h_boxes += 1
+                elif parts[0] == "1":
+                    nh_boxes += 1
+        audit["exact_duplicates_within_split"] += split_dups
+        total_h += h_boxes
+        total_nh += nh_boxes
+        audit["splits"][split] = {
+            "images": len(imgs),
+            "helmet_boxes": h_boxes,
+            "no_helmet_boxes": nh_boxes,
+            "within_split_duplicates": split_dups,
+        }
+
+    # Check train/val/test leakage
+    for split_a, split_b in (("train", "val"), ("train", "test"), ("val", "test")):
+        overlap = set(hashes_by_split[split_a].keys()) & set(hashes_by_split[split_b].keys())
+        for digest in sorted(overlap):
+            audit["cross_split_leakage_hashes"].append({
+                "splits": [split_a, split_b],
+                "hash_prefix": digest[:12],
+                "files_a": hashes_by_split[split_a][digest],
+                "files_b": hashes_by_split[split_b][digest],
+            })
+
+    total_imgs = sum(v["images"] for v in audit["splits"].values())
+    if total_imgs < 3000:
+        audit["warnings"].append(
+            f"Dataset has {total_imgs} images (recommended target: 3,000-5,000 diverse annotated images)."
+        )
+    if total_h > 0 and total_nh > 0:
+        ratio = max(total_h / total_nh, total_nh / total_h)
+        audit["class_imbalance_ratio"] = round(ratio, 2)
+        if ratio > 2.0:
+            audit["warnings"].append(
+                f"Class imbalance detected (Helmet={total_h}, No Helmet={total_nh}, ratio={ratio:.2f}:1)."
+            )
+    if audit["cross_split_leakage_hashes"]:
+        audit["warnings"].append(
+            f"Found {len(audit['cross_split_leakage_hashes'])} duplicate image(s) shared across splits!"
+        )
+    if audit["corrupted_images"]:
+        audit["warnings"].append(f"Found {len(audit['corrupted_images'])} corrupted/unreadable image(s).")
+    if audit["missing_labels"]:
+        audit["warnings"].append(f"Found {len(audit['missing_labels'])} image(s) missing label files.")
+    return audit
+
+
 def convert_voc_dataset(
     input_dir: Path,
     output_dir: Path,
@@ -263,24 +387,45 @@ def convert_voc_dataset(
     if not xml_files:
         raise ValueError(f"No Pascal VOC XML files found under {input_dir}")
 
+    # Index by relative path stem first to avoid silent stem collisions across folders
     image_index: Dict[str, Path] = {}
     for path in input_dir.rglob("*"):
         if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
             image_index.setdefault(path.stem, path)
 
     pairs: List[Tuple[Path, Path]] = []
+    seen_hashes: set[str] = set()
+    skipped_dups = 0
+    skipped_corrupt = 0
+
     for xml_path in xml_files:
-        img_path = _find_matching_image(xml_path.stem, image_index)
-        if img_path is not None:
-            pairs.append((img_path, xml_path))
+        sibling_img = None
+        for ext in IMAGE_EXTENSIONS:
+            cand = xml_path.with_suffix(ext)
+            if cand.is_file():
+                sibling_img = cand
+                break
+        img_path = sibling_img or _find_matching_image(xml_path.stem, image_index)
+        if img_path is None:
+            continue
+        if not _is_readable_image(img_path):
+            skipped_corrupt += 1
+            continue
+        digest = _sha256_file(img_path)
+        if digest in seen_hashes:
+            skipped_dups += 1
+            continue
+        seen_hashes.add(digest)
+        pairs.append((img_path, xml_path))
 
     if not pairs:
-        raise ValueError("Found XML annotations, but no matching image files.")
+        raise ValueError("Found XML annotations, but no valid matching image files.")
 
     splits = _split_items(pairs, train_ratio, val_ratio, seed)
     _reset_output_dirs(output_dir)
 
     summary: Dict[str, Counter] = {split: Counter() for split in ("train", "val", "test")}
+    seen_stems: set[str] = set()
     for split, split_pairs in splits.items():
         for img_path, xml_path in split_pairs:
             lines, counts = parse_voc_xml(xml_path)
@@ -288,8 +433,9 @@ def convert_voc_dataset(
                 summary[split]["skipped_empty"] += 1
                 continue
 
-            dest_img = output_dir / "images" / split / img_path.name
-            dest_lbl = output_dir / "labels" / split / f"{img_path.stem}.txt"
+            unique_stem = _unique_dest_stem(img_path, seen_stems)
+            dest_img = output_dir / "images" / split / f"{unique_stem}{img_path.suffix.lower()}"
+            dest_lbl = output_dir / "labels" / split / f"{unique_stem}.txt"
             shutil.copy2(img_path, dest_img)
             dest_lbl.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -297,6 +443,8 @@ def convert_voc_dataset(
             summary[split]["helmet_boxes"] += counts[0]
             summary[split]["no_helmet_boxes"] += counts[1]
 
+    if skipped_dups or skipped_corrupt:
+        print(f"Filtered before split: {skipped_dups} exact duplicate(s), {skipped_corrupt} corrupted image(s).")
     return summary
 
 
@@ -381,16 +529,30 @@ def convert_yolo_dataset(
 
     _reset_output_dirs(output_dir)
     summary: Dict[str, Counter] = {split: Counter() for split in ("train", "val", "test")}
+    seen_hashes: set[str] = set()
+    seen_stems: set[str] = set()
+    skipped_dups = 0
+    skipped_corrupt = 0
 
     for split, split_pairs in splits.items():
         for img_path, lbl_path in split_pairs:
+            if not _is_readable_image(img_path):
+                skipped_corrupt += 1
+                continue
+            digest = _sha256_file(img_path)
+            if digest in seen_hashes:
+                skipped_dups += 1
+                continue
+            seen_hashes.add(digest)
+
             lines, counts = remap_yolo_label_file(lbl_path, id_remap)
             if not lines:
                 summary[split]["skipped_empty"] += 1
                 continue
 
-            dest_img = output_dir / "images" / split / img_path.name
-            dest_lbl = output_dir / "labels" / split / f"{img_path.stem}.txt"
+            unique_stem = _unique_dest_stem(img_path, seen_stems)
+            dest_img = output_dir / "images" / split / f"{unique_stem}{img_path.suffix.lower()}"
+            dest_lbl = output_dir / "labels" / split / f"{unique_stem}.txt"
             shutil.copy2(img_path, dest_img)
             dest_lbl.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -398,6 +560,8 @@ def convert_yolo_dataset(
             summary[split]["helmet_boxes"] += counts[0]
             summary[split]["no_helmet_boxes"] += counts[1]
 
+    if skipped_dups or skipped_corrupt:
+        print(f"Filtered duplicates/corrupt images: {skipped_dups} duplicate(s), {skipped_corrupt} corrupt.")
     print(f"Source YOLO classes: {src_names}")
     print(f"Applied class remap (0=Helmet, 1=No Helmet): {id_remap}")
     return summary
@@ -432,6 +596,9 @@ def prepare_dataset(
         summary = convert_yolo_dataset(source_dir, output_dir, dataset_slug, train_ratio, val_ratio, seed)
 
     data_yaml = _write_data_yaml(output_dir)
+    audit = _audit_output_dataset(output_dir)
+    audit_path = output_dir / "dataset_audit_report.json"
+    audit_path.write_text(json.dumps(audit, indent=2), encoding="utf-8")
 
     print("\nDataset preparation summary:")
     for split in ("train", "val", "test"):
@@ -442,7 +609,12 @@ def prepare_dataset(
             f"No Helmet boxes: {st['no_helmet_boxes']:6d} | "
             f"Skipped empty: {st['skipped_empty']:4d}"
         )
-    print(f"\nGenerated YOLOv8 config: {data_yaml.resolve()}")
+    if audit["warnings"]:
+        print("\nDataset audit warnings:")
+        for w in audit["warnings"]:
+            print(f"  - {w}")
+    print(f"\nGenerated YOLOv8/YOLO11 config: {data_yaml.resolve()}")
+    print(f"Saved dataset audit report:     {audit_path.resolve()}")
     return data_yaml
 
 

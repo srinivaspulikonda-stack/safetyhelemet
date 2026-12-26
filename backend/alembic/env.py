@@ -6,7 +6,7 @@ from sqlalchemy import engine_from_config, pool
 from app.core.config import get_settings
 from app.database.base import Base
 from app.database.connection import normalize_database_url
-from app.models import Admin, DetectionRecord, SafetyAlert, VehicleCapture  # noqa: F401
+from app.models import Admin, DetectionEvent, DetectionRecord, SafetyAlert, VehicleCapture  # noqa: F401
 
 config = context.config
 

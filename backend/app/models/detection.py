@@ -10,6 +10,7 @@ from app.models.admin import utc_now_naive
 
 if TYPE_CHECKING:
     from app.models.alert import SafetyAlert
+    from app.models.detection_event import DetectionEvent
 
 
 class DetectionRecord(Base):
@@ -25,6 +26,7 @@ class DetectionRecord(Base):
     total_workers: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     helmet_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     no_helmet_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    uncertain_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     compliance_percentage: Mapped[float] = mapped_column(Numeric(5, 2), nullable=False, default=0.00)
     violation_status: Mapped[str] = mapped_column(
         String(30), nullable=False, default=ViolationStatus.NO_WORKERS.value
@@ -35,6 +37,12 @@ class DetectionRecord(Base):
 
     alerts: Mapped[List["SafetyAlert"]] = relationship(
         "SafetyAlert",
+        back_populates="detection",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    events: Mapped[List["DetectionEvent"]] = relationship(
+        "DetectionEvent",
         back_populates="detection",
         cascade="all, delete-orphan",
         passive_deletes=True,
