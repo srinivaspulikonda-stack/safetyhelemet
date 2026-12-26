@@ -179,6 +179,95 @@ def suppress_overlapping_detections(
     return kept
 
 
+def fuse_ensemble_detections(
+    primary_dets: List[RawDetection],
+    secondary_dets: List[RawDetection],
+    *,
+    iou_threshold: float = 0.40,
+    helmet_min_conf: float = 0.50,
+    no_helmet_min_conf: float = 0.32,
+) -> List[RawDetection]:
+    """Weighted Box Fusion (WBF) consensus across two YOLOv8 backbones.
+
+    - Matching predictions from both models merge via confidence-weighted average
+      and gain an agreement boost (capped at 0.99).
+    - Single-model weak Helmet predictions (< helmet_min_conf) are filtered out to
+      prevent false-green boxes on dark hair/shadows.
+    """
+    tagged: List[Tuple[int, RawDetection]] = [
+        (0, d) for d in primary_dets
+    ] + [
+        (1, d) for d in secondary_dets
+    ]
+    if not tagged:
+        return []
+
+    tagged.sort(key=lambda item: item[1].confidence, reverse=True)
+    clusters: List[List[Tuple[int, RawDetection]]] = []
+
+    for model_id, det in tagged:
+        box = (det.x1, det.y1, det.x2, det.y2)
+        matched_cluster = None
+        for cluster in clusters:
+            ref = cluster[0][1]
+            rbox = (ref.x1, ref.y1, ref.x2, ref.y2)
+            if (
+                compute_iou(box, rbox) >= iou_threshold
+                or _containment_ratio(box, rbox) >= 0.72
+                or _containment_ratio(rbox, box) >= 0.72
+            ):
+                matched_cluster = cluster
+                break
+        if matched_cluster is None:
+            clusters.append([(model_id, det)])
+        else:
+            matched_cluster.append((model_id, det))
+
+    fused: List[RawDetection] = []
+    for cluster in clusters:
+        # Sum confidence per class across models
+        score_by_label: Dict[str, float] = {}
+        models_by_label: Dict[str, set[int]] = {}
+        for mid, det in cluster:
+            score_by_label[det.label] = score_by_label.get(det.label, 0.0) + det.confidence
+            models_by_label.setdefault(det.label, set()).add(mid)
+
+        best_label = max(score_by_label.items(), key=lambda kv: kv[1])[0]
+        winners = [det for _mid, det in cluster if det.label == best_label]
+        total_w = sum(d.confidence for d in winners) or 1.0
+        wx1 = sum(d.x1 * d.confidence for d in winners) / total_w
+        wy1 = sum(d.y1 * d.confidence for d in winners) / total_w
+        wx2 = sum(d.x2 * d.confidence for d in winners) / total_w
+        wy2 = sum(d.y2 * d.confidence for d in winners) / total_w
+
+        n_agreeing = len(models_by_label.get(best_label, set()))
+        max_conf = max(d.confidence for d in winners)
+        avg_conf = sum(d.confidence for d in winners) / len(winners)
+        if n_agreeing >= 2:
+            # Consensus agreement boost anchored near stronger detector
+            final_conf = min(0.99, max(max_conf, avg_conf * 1.12) + 0.06)
+        else:
+            final_conf = max_conf
+
+        min_required = helmet_min_conf if best_label == LABEL_HELMET else no_helmet_min_conf
+        if final_conf < min_required:
+            continue
+
+        fused.append(
+            RawDetection(
+                label=best_label,
+                raw_class=winners[0].raw_class,
+                confidence=round(float(final_conf), 4),
+                x1=wx1,
+                y1=wy1,
+                x2=wx2,
+                y2=wy2,
+            )
+        )
+
+    return suppress_overlapping_detections(fused, iou_threshold=0.45)
+
+
 def draw_detections(
     frame: np.ndarray,
     detections: List[RawDetection],
@@ -685,7 +774,7 @@ class HelmetDetector:
         configured = self._ensure_loaded()
         sec_ready = self._ensure_secondary_loaded() if configured else False
         if configured:
-            msg = f"YOLOv8 dual-model helmet ensemble ready on {self._device.upper()}." if sec_ready else f"YOLOv8 model loaded and ready on {self._device.upper()}."
+            msg = f"YOLOv8n + YOLOv8s WBF consensus ensemble ready on {self._device.upper()}." if sec_ready else f"YOLOv8 model loaded and ready on {self._device.upper()}."
             if self._unmapped:
                 msg += f" Ignoring unmapped classes: {', '.join(self._unmapped)}."
         elif self._load_error:
@@ -730,7 +819,7 @@ class HelmetDetector:
         has_secondary = self._ensure_secondary_loaded()
 
         with self._lock:
-            dets = self._run_model(
+            primary_dets = self._run_model(
                 self._model,
                 self._class_map,
                 self._raw_names,
@@ -739,20 +828,25 @@ class HelmetDetector:
                 iou=settings.iou_threshold,
                 imgsz=target_imgsz,
             )
+            secondary_dets: List[RawDetection] = []
             if has_secondary and self._sec_model is not None:
-                dets.extend(
-                    self._run_model(
-                        self._sec_model,
-                        self._sec_class_map,
-                        self._sec_raw_names,
-                        prepared,
-                        conf=settings.confidence_threshold,
-                        iou=settings.iou_threshold,
-                        imgsz=target_imgsz,
-                    )
+                secondary_dets = self._run_model(
+                    self._sec_model,
+                    self._sec_class_map,
+                    self._sec_raw_names,
+                    prepared,
+                    conf=settings.confidence_threshold,
+                    iou=settings.iou_threshold,
+                    imgsz=target_imgsz,
                 )
 
-        return suppress_overlapping_detections(dets, iou_threshold=settings.iou_threshold)
+        return fuse_ensemble_detections(
+            primary_dets,
+            secondary_dets,
+            iou_threshold=0.40,
+            helmet_min_conf=settings.helmet_min_confidence,
+            no_helmet_min_conf=settings.no_helmet_min_confidence,
+        )
 
 
 class VehicleDetector:

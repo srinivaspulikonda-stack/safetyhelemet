@@ -40,14 +40,16 @@ class Settings(BaseSettings):
     default_admin_email: str = "admin@safetyhelmet.local"
     default_admin_password: str = "Admin@12345"
 
-    # YOLOv8 Dual-Model Helmet Ensemble (primary + secondary rider model)
+    # YOLOv8 Consensus Helmet Ensemble (YOLOv8n + YOLOv8s hard-hat models)
     model_path: str = "models/best.pt"
-    secondary_helmet_model_path: str = "models/rider_helmet.pt"
-    confidence_threshold: float = 0.28
+    secondary_helmet_model_path: str = "models/hardhat_s.pt"
+    confidence_threshold: float = 0.30
+    helmet_min_confidence: float = 0.50
+    no_helmet_min_confidence: float = 0.32
     iou_threshold: float = 0.45
     helmet_imgsz_image: int = 640
-    helmet_imgsz_video: int = 480
-    helmet_imgsz_live: int = 480
+    helmet_imgsz_video: int = 640
+    helmet_imgsz_live: int = 640
     helmet_class_names: str = ""
     no_helmet_class_names: str = ""
 
