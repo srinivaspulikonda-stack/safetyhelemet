@@ -1,9 +1,10 @@
-"""YOLOv8 + OpenCV safety helmet detection engine.
+"""YOLOv8 + OpenCV detection engine:
+- Higher-accuracy Helmet / No Helmet detection (cross-class NMS, low-light CLAHE, configurable imgsz)
+- Silent motorcycle localization (COCO class 3 ONLY — no vehicle bounding boxes drawn!)
+- Clean bike license plate detection, enhancement, upscaling, and RapidOCR extraction for fine filing
 
 IMPORTANT:
-This engine NEVER fabricates or randomizes predictions. If backend/models/best.pt
-is not present or cannot be loaded, ModelNotConfiguredError is raised so API
-routes return a transparent 503 error with setup instructions.
+This engine NEVER fabricates or randomizes predictions or plate numbers.
 """
 
 from dataclasses import dataclass
@@ -22,13 +23,11 @@ from app.core.config import BACKEND_DIR, get_settings
 from app.core.constants import (
     COLOR_HELMET_BGR,
     COLOR_NO_HELMET_BGR,
-    COLOR_VEHICLE_BGR,
     DEFAULT_HELMET_ALIASES,
     DEFAULT_NO_HELMET_ALIASES,
     LABEL_HELMET,
     LABEL_NO_HELMET,
     MODEL_SETUP_INSTRUCTIONS,
-    VEHICLE_COCO_CLASSES,
 )
 
 logger = logging.getLogger(__name__)
@@ -45,14 +44,23 @@ class ModelNotConfiguredError(RuntimeError):
 
 @dataclass
 class RawDetection:
-    label: str           # Canonical: "Helmet" | "No Helmet"
-    raw_class: str       # Original class name from best.pt
+    label: str           # Canonical: "Helmet" | "No Helmet" | "Motorcycle" | "License Plate"
+    raw_class: str       # Original class name from weights
     confidence: float
     x1: float
     y1: float
     x2: float
     y2: float
     track_id: Optional[int] = None
+
+
+@dataclass
+class ExtractedPlateEvidence:
+    crop_bgr: np.ndarray
+    plate_number: str
+    confidence: float
+    crop_source: str     # "plate_detector" | "bike_rear_crop"
+    plate_box: Tuple[float, float, float, float]
 
 
 def _normalize_class_name(name: str) -> str:
@@ -115,12 +123,71 @@ def calculate_compliance(helmet_count: int, total_workers: int) -> float:
     return round((helmet_count / total_workers) * 100.0, 2)
 
 
+def enhance_low_light_frame(frame_bgr: np.ndarray) -> np.ndarray:
+    """Gently lift dim/backlit frames via LAB CLAHE while leaving well-lit images untouched."""
+    if frame_bgr is None or frame_bgr.size == 0:
+        return frame_bgr
+    lab = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    mean_l = float(np.mean(l_ch))
+    std_l = float(np.std(l_ch))
+    if mean_l >= 105.0 and std_l >= 42.0:
+        return frame_bgr
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    l_enh = clahe.apply(l_ch)
+    merged = cv2.merge((l_enh, a_ch, b_ch))
+    return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
+
+
+def _containment_ratio(inner: Tuple[float, float, float, float], outer: Tuple[float, float, float, float]) -> float:
+    """Fraction of `inner` box area contained inside `outer` box."""
+    ix1 = max(inner[0], outer[0])
+    iy1 = max(inner[1], outer[1])
+    ix2 = min(inner[2], outer[2])
+    iy2 = min(inner[3], outer[3])
+    iw = max(0.0, ix2 - ix1)
+    ih = max(0.0, iy2 - iy1)
+    inter = iw * ih
+    inner_area = max(1e-6, (inner[2] - inner[0]) * (inner[3] - inner[1]))
+    return inter / inner_area
+
+
+def suppress_overlapping_detections(
+    detections: List[RawDetection],
+    iou_threshold: float = 0.45,
+    containment_threshold: float = 0.72,
+) -> List[RawDetection]:
+    """Class-agnostic IoU + containment NMS preventing double/opposing boxes on one head."""
+    if len(detections) <= 1:
+        return detections
+    ordered = sorted(detections, key=lambda d: d.confidence, reverse=True)
+    kept: List[RawDetection] = []
+    for det in ordered:
+        box = (det.x1, det.y1, det.x2, det.y2)
+        duplicate = False
+        for k in kept:
+            kbox = (k.x1, k.y1, k.x2, k.y2)
+            if (
+                compute_iou(box, kbox) >= iou_threshold
+                or _containment_ratio(box, kbox) >= containment_threshold
+                or _containment_ratio(kbox, box) >= containment_threshold
+            ):
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(det)
+    return kept
+
+
 def draw_detections(
     frame: np.ndarray,
     detections: List[RawDetection],
-    vehicle_detections: Optional[List[RawDetection]] = None,
+    _vehicle_detections: Optional[List[RawDetection]] = None,
 ) -> np.ndarray:
-    """Draw crisp green (Helmet), red (No Helmet), and blue (Vehicle) bounding boxes."""
+    """Draw ONLY green (Helmet) and red (No Helmet) bounding boxes.
+
+    Per requirement, vehicles are NOT indicated with bounding boxes on the frame.
+    """
     annotated = frame.copy()
     height, width = annotated.shape[:2]
     thickness = max(2, int(round(min(height, width) / 360)))
@@ -128,14 +195,9 @@ def draw_detections(
     font_thickness = max(1, thickness - 1)
     font = cv2.FONT_HERSHEY_SIMPLEX
 
-    combined: List[Tuple[RawDetection, Tuple[int, int, int]]] = []
-    for det in (vehicle_detections or []):
-        combined.append((det, COLOR_VEHICLE_BGR))
     for det in detections:
-        color = COLOR_HELMET_BGR if det.label == LABEL_HELMET else COLOR_NO_HELMET_BGR
-        combined.append((det, color))
-
-    for det, color in combined:
+        if det.label not in (LABEL_HELMET, LABEL_NO_HELMET):
+            continue
         x1 = max(0, min(width - 1, int(round(det.x1))))
         y1 = max(0, min(height - 1, int(round(det.y1))))
         x2 = max(0, min(width - 1, int(round(det.x2))))
@@ -143,6 +205,7 @@ def draw_detections(
         if x2 <= x1 or y2 <= y1:
             continue
 
+        color = COLOR_HELMET_BGR if det.label == LABEL_HELMET else COLOR_NO_HELMET_BGR
         cv2.rectangle(annotated, (x1, y1), (x2, y2), color, thickness)
 
         caption = f"{det.label} {det.confidence * 100:.1f}%"
@@ -166,25 +229,121 @@ def draw_detections(
     return annotated
 
 
-def crop_vehicle_image(
+def crop_region(
     frame: np.ndarray,
-    det: RawDetection,
-    pad_ratio: float = 0.08,
+    box: Tuple[float, float, float, float],
+    pad_ratio: float = 0.10,
 ) -> Optional[np.ndarray]:
-    """Crop a padded vehicle region from a BGR OpenCV frame."""
+    """Crop a padded bounding-box region safely clamped inside image dimensions."""
     height, width = frame.shape[:2]
-    bw = max(1.0, det.x2 - det.x1)
-    bh = max(1.0, det.y2 - det.y1)
-    pad_x = bw * pad_ratio
-    pad_y = bh * pad_ratio
-
-    x1 = max(0, int(round(det.x1 - pad_x)))
-    y1 = max(0, int(round(det.y1 - pad_y)))
-    x2 = min(width, int(round(det.x2 + pad_x)))
-    y2 = min(height, int(round(det.y2 + pad_y)))
+    bx1, by1, bx2, by2 = box
+    bw = max(1.0, bx2 - bx1)
+    bh = max(1.0, by2 - by1)
+    x1 = max(0, int(round(bx1 - bw * pad_ratio)))
+    y1 = max(0, int(round(by1 - bh * pad_ratio)))
+    x2 = min(width, int(round(bx2 + bw * pad_ratio)))
+    y2 = min(height, int(round(by2 + bh * pad_ratio)))
     if x2 - x1 < 8 or y2 - y1 < 8:
         return None
     return frame[y1:y2, x1:x2].copy()
+
+
+def enhance_plate_image(crop_bgr: np.ndarray, min_width: int = 420) -> np.ndarray:
+    """Upscale, denoise, balance contrast, and sharpen a bike license plate crop for fine filing."""
+    h, w = crop_bgr.shape[:2]
+    if w <= 0 or h <= 0:
+        return crop_bgr
+
+    out = crop_bgr
+    if w < min_width:
+        scale = min(4.0, min_width / float(w))
+        new_w = max(w, int(round(w * scale)))
+        new_h = max(h, int(round(h * scale)))
+        out = cv2.resize(out, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
+
+    # Edge-preserving denoise
+    out = cv2.bilateralFilter(out, d=7, sigmaColor=45, sigmaSpace=45)
+
+    # Adaptive contrast boost on luminance channel (preserves real plate colors like white/yellow/green)
+    lab = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(6, 6))
+    l_ch = clahe.apply(l_ch)
+    out = cv2.cvtColor(cv2.merge((l_ch, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+
+    # Subtle unsharp mask for crisp plate digits
+    blurred = cv2.GaussianBlur(out, (0, 0), sigmaX=1.2)
+    out = cv2.addWeighted(out, 1.45, blurred, -0.45, 0)
+    return out
+
+
+class PlateOCRReader:
+    """Thread-safe lazy RapidOCR reader for extracting uppercase alphanumeric plate text."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._engine = None
+        self._attempted = False
+
+    def _ensure_engine(self):
+        with self._lock:
+            if self._attempted:
+                return self._engine
+            self._attempted = True
+            try:
+                from rapidocr_onnxruntime import RapidOCR
+
+                self._engine = RapidOCR()
+                logger.info("Initialized RapidOCR engine for bike number plate reading.")
+            except Exception as exc:
+                logger.warning("RapidOCR unavailable (%s); plate images will still be captured cleanly.", exc)
+                self._engine = None
+            return self._engine
+
+    def is_available(self) -> bool:
+        return self._ensure_engine() is not None
+
+    def read_plate(self, enhanced_plate_bgr: np.ndarray) -> str:
+        """Return cleaned uppercase alphanumeric plate string, or '' if unreadable."""
+        engine = self._ensure_engine()
+        if engine is None or enhanced_plate_bgr is None or enhanced_plate_bgr.size == 0:
+            return ""
+        try:
+            with self._lock:
+                results, _elapse = engine(enhanced_plate_bgr)
+        except Exception as exc:
+            logger.debug("OCR failed on plate crop: %s", exc)
+            return ""
+
+        if not results:
+            return ""
+
+        # Sort top-to-bottom, left-to-right for 2-line motorcycle number plates
+        tokens: List[Tuple[float, float, str, float]] = []
+        for entry in results:
+            if len(entry) < 3:
+                continue
+            box_pts, raw_text, conf = entry[0], str(entry[1]), float(entry[2])
+            if conf < 0.45:
+                continue
+            cleaned = re.sub(r"[^A-Z0-9]", "", raw_text.upper())
+            if not cleaned:
+                continue
+            avg_y = sum(pt[1] for pt in box_pts) / len(box_pts)
+            avg_x = sum(pt[0] for pt in box_pts) / len(box_pts)
+            tokens.append((avg_y, avg_x, cleaned, conf))
+
+        if not tokens:
+            return ""
+
+        # Group vertically close tokens onto the same line
+        tokens.sort(key=lambda t: (round(t[0] / 25.0), t[1]))
+        combined = "".join(t[2] for t in tokens)
+        if len(combined) < 4 or len(combined) > 15:
+            return ""
+        if not re.search(r"[0-9]", combined):
+            return ""
+        return combined
 
 
 def compute_iou(box_a: Tuple[float, float, float, float], box_b: Tuple[float, float, float, float]) -> float:
@@ -230,7 +389,6 @@ class SimpleIoUTracker:
         self.all_tracks: Dict[int, _TrackState] = {}
 
     def update(self, detections: List[RawDetection], frame_idx: int) -> List[RawDetection]:
-        # Expire stale tracks from active matching pool (retain in all_tracks for final count)
         stale_ids = [
             tid for tid, st in self._active.items() if frame_idx - st.last_seen_frame > self.max_age_frames
         ]
@@ -281,7 +439,6 @@ class SimpleIoUTracker:
         return detections
 
     def summary_counts(self) -> Tuple[int, int, int]:
-        """Return (total_workers, helmet_count, no_helmet_count) using majority vote per track."""
         helmet = 0
         no_helmet = 0
         for state in self.all_tracks.values():
@@ -293,10 +450,7 @@ class SimpleIoUTracker:
 
 
 def transcode_to_h264(input_path: Path, output_path: Path) -> str:
-    """Re-encode an OpenCV-written MP4 into browser-friendly H.264 MP4 via imageio-ffmpeg.
-
-    Returns the codec label ('h264' or fallback 'mp4v').
-    """
+    """Re-encode an OpenCV-written MP4 into browser-friendly H.264 MP4 via imageio-ffmpeg."""
     try:
         import imageio_ffmpeg
 
@@ -340,13 +494,18 @@ def transcode_to_h264(input_path: Path, output_path: Path) -> str:
 
 
 class HelmetDetector:
-    """Thread-safe lazy YOLOv8 safety helmet detector with mtime hot-reloading."""
+    """Thread-safe lazy YOLOv8 safety helmet detector with accuracy tuning & hot-reload."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._model = None
         self._model_mtime: Optional[float] = None
         self._model_path: Optional[Path] = None
+        self._sec_model = None
+        self._sec_mtime: Optional[float] = None
+        self._sec_path: Optional[Path] = None
+        self._sec_class_map: Dict[int, str] = {}
+        self._sec_raw_names: Dict[int, str] = {}
         self._load_error: Optional[str] = None
         self._device: str = "cpu"
         self._class_map: Dict[int, str] = {}
@@ -408,9 +567,7 @@ class HelmetDetector:
                     self._unmapped = unmapped
                     self._load_error = (
                         f"Model loaded from {settings.display_model_path}, but none of its classes "
-                        f"({list(raw_names.values())}) match helmet/no-helmet labels. "
-                        "Configure HELMET_CLASS_NAMES and NO_HELMET_CLASS_NAMES in backend/.env "
-                        "or train a safety helmet dataset."
+                        f"({list(raw_names.values())}) match helmet/no-helmet labels."
                     )
                     return False
 
@@ -424,7 +581,7 @@ class HelmetDetector:
                 self._unmapped = unmapped
                 self._load_error = None
                 logger.info(
-                    "Loaded YOLOv8 model from %s on %s | classes=%s",
+                    "Loaded YOLOv8 helmet model from %s on %s | classes=%s",
                     target_path,
                     self._device,
                     raw_names,
@@ -438,11 +595,97 @@ class HelmetDetector:
                 logger.exception("Failed to load YOLOv8 weights at %s", target_path)
                 return False
 
+    def _ensure_secondary_loaded(self) -> bool:
+        settings = get_settings()
+        sec_path = settings.resolved_secondary_model_path
+        if not sec_path.is_file() or sec_path == settings.resolved_model_path:
+            self._sec_model = None
+            self._sec_mtime = None
+            self._sec_path = sec_path
+            self._sec_class_map = {}
+            self._sec_raw_names = {}
+            return False
+
+        current_mtime = sec_path.stat().st_mtime
+        if self._sec_model is not None and self._sec_path == sec_path and self._sec_mtime == current_mtime:
+            return True
+
+        try:
+            _ensure_ultralytics_config_dir()
+            from ultralytics import YOLO
+
+            model = YOLO(str(sec_path))
+            raw_names = {int(k): str(v) for k, v in (model.names or {}).items()}
+            class_map, _mh, _mnh, _un = map_class_names(raw_names)
+            if not class_map:
+                self._sec_model = None
+                return False
+            self._sec_model = model
+            self._sec_mtime = current_mtime
+            self._sec_path = sec_path
+            self._sec_raw_names = raw_names
+            self._sec_class_map = class_map
+            logger.info("Loaded secondary rider helmet model from %s | classes=%s", sec_path, raw_names)
+            return True
+        except Exception as exc:
+            logger.warning("Secondary helmet model unavailable (%s): %s", sec_path, exc)
+            self._sec_model = None
+            return False
+
+    def _run_model(
+        self,
+        model,
+        class_map: Dict[int, str],
+        raw_names: Dict[int, str],
+        prepared_bgr: np.ndarray,
+        *,
+        conf: float,
+        iou: float,
+        imgsz: int,
+    ) -> List[RawDetection]:
+        results = model.predict(
+            source=prepared_bgr,
+            conf=conf,
+            iou=iou,
+            imgsz=imgsz,
+            agnostic_nms=True,
+            device=self._device,
+            verbose=False,
+        )
+        detections: List[RawDetection] = []
+        if not results:
+            return detections
+        boxes = getattr(results[0], "boxes", None)
+        if boxes is None or len(boxes) == 0:
+            return detections
+
+        xyxy_arr = boxes.xyxy.cpu().numpy()
+        conf_arr = boxes.conf.cpu().numpy()
+        cls_arr = boxes.cls.cpu().numpy().astype(int)
+        for coords, c_val, cls_id in zip(xyxy_arr, conf_arr, cls_arr):
+            canonical = class_map.get(int(cls_id))
+            if canonical is None:
+                continue
+            x1, y1, x2, y2 = (float(c) for c in coords)
+            detections.append(
+                RawDetection(
+                    label=canonical,
+                    raw_class=raw_names.get(int(cls_id), str(cls_id)),
+                    confidence=round(float(c_val), 4),
+                    x1=x1,
+                    y1=y1,
+                    x2=x2,
+                    y2=y2,
+                )
+            )
+        return detections
+
     def get_status(self) -> Dict[str, object]:
         settings = get_settings()
         configured = self._ensure_loaded()
+        sec_ready = self._ensure_secondary_loaded() if configured else False
         if configured:
-            msg = f"YOLOv8 model loaded and ready on {self._device.upper()}."
+            msg = f"YOLOv8 dual-model helmet ensemble ready on {self._device.upper()}." if sec_ready else f"YOLOv8 model loaded and ready on {self._device.upper()}."
             if self._unmapped:
                 msg += f" Ignoring unmapped classes: {', '.join(self._unmapped)}."
         elif self._load_error:
@@ -450,8 +693,7 @@ class HelmetDetector:
         else:
             msg = (
                 f"Trained YOLOv8 model weights not found at '{settings.display_model_path}'. "
-                "Real detection is disabled until best.pt is configured. "
-                "No simulated or random predictions are ever returned."
+                "Real detection is disabled until best.pt is configured."
             )
 
         return {
@@ -467,8 +709,13 @@ class HelmetDetector:
             "instructions": [] if configured else list(MODEL_SETUP_INSTRUCTIONS),
         }
 
-    def predict_frame(self, frame_bgr: np.ndarray) -> List[RawDetection]:
-        """Run YOLOv8 inference on a BGR OpenCV frame and return mapped detections."""
+    def predict_frame(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        imgsz: Optional[int] = None,
+    ) -> List[RawDetection]:
+        """Run dual-model YOLOv8 ensemble (close-up/site + rider models) with overlap NMS."""
         settings = get_settings()
         if not self._ensure_loaded() or self._model is None:
             reason = (
@@ -478,49 +725,38 @@ class HelmetDetector:
             )
             raise ModelNotConfiguredError(reason, settings.display_model_path)
 
+        prepared = enhance_low_light_frame(frame_bgr)
+        target_imgsz = int(imgsz or settings.helmet_imgsz_live)
+        has_secondary = self._ensure_secondary_loaded()
+
         with self._lock:
-            results = self._model.predict(
-                source=frame_bgr,
+            dets = self._run_model(
+                self._model,
+                self._class_map,
+                self._raw_names,
+                prepared,
                 conf=settings.confidence_threshold,
                 iou=settings.iou_threshold,
-                device=self._device,
-                verbose=False,
+                imgsz=target_imgsz,
             )
-
-        detections: List[RawDetection] = []
-        if not results:
-            return detections
-
-        result = results[0]
-        boxes = getattr(result, "boxes", None)
-        if boxes is None or len(boxes) == 0:
-            return detections
-
-        xyxy_arr = boxes.xyxy.cpu().numpy()
-        conf_arr = boxes.conf.cpu().numpy()
-        cls_arr = boxes.cls.cpu().numpy().astype(int)
-
-        for coords, conf, cls_id in zip(xyxy_arr, conf_arr, cls_arr):
-            canonical_label = self._class_map.get(int(cls_id))
-            if canonical_label is None:
-                continue
-            x1, y1, x2, y2 = (float(c) for c in coords)
-            detections.append(
-                RawDetection(
-                    label=canonical_label,
-                    raw_class=self._raw_names.get(int(cls_id), str(cls_id)),
-                    confidence=round(float(conf), 4),
-                    x1=x1,
-                    y1=y1,
-                    x2=x2,
-                    y2=y2,
+            if has_secondary and self._sec_model is not None:
+                dets.extend(
+                    self._run_model(
+                        self._sec_model,
+                        self._sec_class_map,
+                        self._sec_raw_names,
+                        prepared,
+                        conf=settings.confidence_threshold,
+                        iou=settings.iou_threshold,
+                        imgsz=target_imgsz,
+                    )
                 )
-            )
-        return detections
+
+        return suppress_overlapping_detections(dets, iou_threshold=settings.iou_threshold)
 
 
 class VehicleDetector:
-    """Thread-safe lazy YOLOv8 COCO vehicle detector (Bicycle, Car, Motorcycle, Bus, Truck)."""
+    """Silent motorcycle-only locator (COCO class 3: motorcycle). Never draws vehicle boxes."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -567,14 +803,14 @@ class VehicleDetector:
                 self._model_mtime = current_mtime
                 self._model_path = target_path
                 self._load_error = None
-                logger.info("Loaded YOLOv8 vehicle model from %s on %s", target_path, self._device)
+                logger.info("Loaded silent motorcycle locator from %s on %s", target_path, self._device)
                 return True
             except Exception as exc:
                 self._model = None
                 self._model_mtime = current_mtime
                 self._model_path = target_path
                 self._load_error = str(exc)
-                logger.exception("Failed to load vehicle weights at %s", target_path)
+                logger.exception("Failed to load motorcycle model at %s", target_path)
                 return False
 
     def get_status(self) -> Dict[str, object]:
@@ -583,23 +819,22 @@ class VehicleDetector:
         return {
             "vehicle_model_configured": configured,
             "vehicle_model_path": settings.display_vehicle_model_path,
-            "vehicle_classes": list(VEHICLE_COCO_CLASSES.values()),
+            "vehicle_classes": ["Motorcycle"],
             "vehicle_load_error": self._load_error,
         }
 
     def predict_frame(self, frame_bgr: np.ndarray) -> List[RawDetection]:
-        """Return detected vehicles in BGR frame (empty list when weights are absent)."""
+        """Silently detect ONLY motorcycles (COCO class 3) to scope number-plate capture."""
         if not self._ensure_loaded() or self._model is None:
             return []
 
         settings = get_settings()
-        target_cls_ids = list(VEHICLE_COCO_CLASSES.keys())
         with self._lock:
             results = self._model.predict(
                 source=frame_bgr,
                 conf=settings.vehicle_confidence_threshold,
                 iou=settings.iou_threshold,
-                classes=target_cls_ids,
+                classes=[3],  # STRICTLY motorcycle / bike only
                 device=self._device,
                 verbose=False,
             )
@@ -613,17 +848,12 @@ class VehicleDetector:
 
         xyxy_arr = boxes.xyxy.cpu().numpy()
         conf_arr = boxes.conf.cpu().numpy()
-        cls_arr = boxes.cls.cpu().numpy().astype(int)
-
-        for coords, conf, cls_id in zip(xyxy_arr, conf_arr, cls_arr):
-            label = VEHICLE_COCO_CLASSES.get(int(cls_id))
-            if not label:
-                continue
+        for coords, conf in zip(xyxy_arr, conf_arr):
             x1, y1, x2, y2 = (float(c) for c in coords)
             detections.append(
                 RawDetection(
-                    label=label,
-                    raw_class=label.lower(),
+                    label="Motorcycle",
+                    raw_class="motorcycle",
                     confidence=round(float(conf), 4),
                     x1=x1,
                     y1=y1,
@@ -634,5 +864,203 @@ class VehicleDetector:
         return detections
 
 
+class LicensePlateDetector:
+    """Dedicated YOLOv8 bike license plate detector (backend/models/plate_detector.pt)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._model = None
+        self._model_mtime: Optional[float] = None
+        self._model_path: Optional[Path] = None
+        self._device: str = "cpu"
+        self._load_error: Optional[str] = None
+
+    def _detect_device(self) -> str:
+        try:
+            import torch
+
+            return "cuda" if torch.cuda.is_available() else "cpu"
+        except Exception:
+            return "cpu"
+
+    def _ensure_loaded(self) -> bool:
+        settings = get_settings()
+        target_path = settings.resolved_plate_model_path
+
+        with self._lock:
+            if not target_path.is_file():
+                self._model = None
+                self._model_mtime = None
+                self._model_path = target_path
+                self._load_error = None
+                return False
+
+            current_mtime = target_path.stat().st_mtime
+            if (
+                self._model is not None
+                and self._model_path == target_path
+                and self._model_mtime == current_mtime
+            ):
+                return True
+
+            try:
+                _ensure_ultralytics_config_dir()
+                from ultralytics import YOLO
+
+                self._device = self._detect_device()
+                self._model = YOLO(str(target_path))
+                self._model_mtime = current_mtime
+                self._model_path = target_path
+                self._load_error = None
+                logger.info("Loaded YOLOv8 license plate detector from %s on %s", target_path, self._device)
+                return True
+            except Exception as exc:
+                self._model = None
+                self._model_mtime = current_mtime
+                self._model_path = target_path
+                self._load_error = str(exc)
+                logger.exception("Failed to load license plate weights at %s", target_path)
+                return False
+
+    def get_status(self) -> Dict[str, object]:
+        settings = get_settings()
+        configured = self._ensure_loaded()
+        return {
+            "plate_model_configured": configured,
+            "plate_model_path": settings.display_plate_model_path,
+            "plate_load_error": self._load_error,
+        }
+
+    def predict_region(self, region_bgr: np.ndarray) -> List[RawDetection]:
+        if not self._ensure_loaded() or self._model is None or region_bgr is None or region_bgr.size == 0:
+            return []
+
+        settings = get_settings()
+        with self._lock:
+            results = self._model.predict(
+                source=region_bgr,
+                conf=settings.plate_confidence_threshold,
+                iou=0.45,
+                device=self._device,
+                verbose=False,
+            )
+
+        dets: List[RawDetection] = []
+        if not results:
+            return dets
+        boxes = getattr(results[0], "boxes", None)
+        if boxes is None or len(boxes) == 0:
+            return dets
+
+        xyxy_arr = boxes.xyxy.cpu().numpy()
+        conf_arr = boxes.conf.cpu().numpy()
+        for coords, conf in zip(xyxy_arr, conf_arr):
+            x1, y1, x2, y2 = (float(c) for c in coords)
+            dets.append(
+                RawDetection(
+                    label="License Plate",
+                    raw_class="license_plate",
+                    confidence=round(float(conf), 4),
+                    x1=x1,
+                    y1=y1,
+                    x2=x2,
+                    y2=y2,
+                )
+            )
+        return sorted(dets, key=lambda d: d.confidence, reverse=True)
+
+
+def extract_bike_plate_evidence(
+    frame_bgr: np.ndarray,
+    bike_dets: List[RawDetection],
+    *,
+    has_violation: bool,
+) -> List[ExtractedPlateEvidence]:
+    """Locate bike license plates cleanly, enhance for sharpness, and read text with RapidOCR.
+
+    Strategy:
+      1. For each detected motorcycle, crop with small margin and run plate_detector.pt inside it.
+      2. If no plate is localized on a bike (e.g. blurred/distant), save the lower-rear bike region
+         honestly tagged as 'bike_rear_crop' for manual officer review.
+      3. If no motorcycle body was detected but a violation occurred (e.g. tight close-up photo),
+         run plate_detector.pt on the full frame and capture any detected plate.
+    """
+    evidence: List[ExtractedPlateEvidence] = []
+    h, w = frame_bgr.shape[:2]
+
+    if bike_dets:
+        for bdet in bike_dets:
+            bw = max(1.0, bdet.x2 - bdet.x1)
+            bh = max(1.0, bdet.y2 - bdet.y1)
+            bx1 = max(0, int(round(bdet.x1 - bw * 0.08)))
+            by1 = max(0, int(round(bdet.y1 - bh * 0.05)))
+            bx2 = min(w, int(round(bdet.x2 + bw * 0.08)))
+            by2 = min(h, int(round(bdet.y2 + bh * 0.08)))
+            bike_crop = frame_bgr[by1:by2, bx1:bx2]
+            if bike_crop.size == 0:
+                continue
+
+            plate_hits = plate_detector.predict_region(bike_crop)
+            if plate_hits:
+                best = plate_hits[0]
+                abs_box = (bx1 + best.x1, by1 + best.y1, bx1 + best.x2, by1 + best.y2)
+                raw_plate = crop_region(frame_bgr, abs_box, pad_ratio=0.14)
+                if raw_plate is not None:
+                    enhanced = enhance_plate_image(raw_plate, min_width=420)
+                    plate_text = plate_ocr.read_plate(enhanced)
+                    evidence.append(
+                        ExtractedPlateEvidence(
+                            crop_bgr=enhanced,
+                            plate_number=plate_text,
+                            confidence=best.confidence,
+                            crop_source="plate_detector",
+                            plate_box=abs_box,
+                        )
+                    )
+            else:
+                # Honest fallback: lower-rear section of the motorcycle where the plate mounts
+                rear_box = (
+                    bdet.x1 + bw * 0.05,
+                    bdet.y1 + bh * 0.40,
+                    bdet.x2 - bw * 0.05,
+                    bdet.y2,
+                )
+                raw_rear = crop_region(frame_bgr, rear_box, pad_ratio=0.06)
+                if raw_rear is not None:
+                    enhanced = enhance_plate_image(raw_rear, min_width=420)
+                    plate_text = plate_ocr.read_plate(enhanced)
+                    evidence.append(
+                        ExtractedPlateEvidence(
+                            crop_bgr=enhanced,
+                            plate_number=plate_text,
+                            confidence=bdet.confidence,
+                            crop_source="bike_rear_crop",
+                            plate_box=rear_box,
+                        )
+                    )
+    elif has_violation:
+        # Tight shot where bike body wasn't fully visible, run plate detector directly on full frame
+        full_hits = plate_detector.predict_region(frame_bgr)
+        for pdet in full_hits[:3]:
+            abs_box = (pdet.x1, pdet.y1, pdet.x2, pdet.y2)
+            raw_plate = crop_region(frame_bgr, abs_box, pad_ratio=0.14)
+            if raw_plate is not None:
+                enhanced = enhance_plate_image(raw_plate, min_width=420)
+                plate_text = plate_ocr.read_plate(enhanced)
+                evidence.append(
+                    ExtractedPlateEvidence(
+                        crop_bgr=enhanced,
+                        plate_number=plate_text,
+                        confidence=pdet.confidence,
+                        crop_source="plate_detector",
+                        plate_box=abs_box,
+                    )
+                )
+
+    return evidence
+
+
 helmet_detector = HelmetDetector()
 vehicle_detector = VehicleDetector()
+plate_detector = LicensePlateDetector()
+plate_ocr = PlateOCRReader()

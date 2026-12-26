@@ -30,8 +30,12 @@ class VehicleCapture(Base):
         nullable=True,
     )
     source_type: Mapped[str] = mapped_column(String(30), nullable=False)
-    vehicle_type: Mapped[str] = mapped_column(String(30), nullable=False)
+    vehicle_type: Mapped[str] = mapped_column(String(30), nullable=False, default="Motorcycle")
     confidence: Mapped[float] = mapped_column(Numeric(5, 2), nullable=False, default=0.00)
+    plate_number: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    plate_crop_source: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    fine_status: Mapped[str] = mapped_column(String(30), nullable=False, default="Pending Review")
+    fine_notes: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     captured_image_path: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     cropped_image_path: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now_naive)

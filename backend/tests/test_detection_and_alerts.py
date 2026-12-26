@@ -7,7 +7,14 @@ import cv2
 import numpy as np
 
 from app.core.constants import ALERT_MESSAGE, LABEL_HELMET, LABEL_NO_HELMET
-from app.services.detector import RawDetection, helmet_detector, vehicle_detector
+from app.services.detector import (
+    RawDetection,
+    helmet_detector,
+    plate_detector,
+    plate_ocr,
+    suppress_overlapping_detections,
+    vehicle_detector,
+)
 
 
 def _make_jpeg_bytes(width: int = 320, height: int = 240) -> bytes:
@@ -36,16 +43,20 @@ def _mock_ready_model(monkeypatch, predictor):
             "model_configured": True,
             "model_path": "backend/models/best.pt",
             "device": "cpu",
-            "class_names": {"0": "Helmet", "1": "No Helmet"},
-            "mapped_helmet_classes": ["Helmet"],
-            "mapped_no_helmet_classes": ["No Helmet"],
+            "class_names": {"0": "With Helmet", "1": "Without Helmet"},
+            "mapped_helmet_classes": ["With Helmet"],
+            "mapped_no_helmet_classes": ["Without Helmet"],
             "unmapped_classes": [],
             "load_error": None,
             "message": "YOLOv8 model loaded and ready on CPU.",
             "instructions": [],
         },
     )
-    monkeypatch.setattr(helmet_detector, "predict_frame", predictor)
+    monkeypatch.setattr(
+        helmet_detector,
+        "predict_frame",
+        lambda frame, imgsz=None: predictor(frame),
+    )
 
 
 def test_missing_model_returns_503_and_creates_no_fake_records(test_env, auth_headers):
@@ -177,7 +188,17 @@ def test_live_detection_cooldown_and_alert_status_transitions(test_env, auth_hea
         ],
     )
 
-    # First frame creates record & alert
+    # Frame 1 starts confirmation streak (prevents 1-frame flicker false alert)
+    f0 = client.post(
+        "/api/detection/live",
+        headers=auth_headers,
+        files={"file": ("frame.jpg", io.BytesIO(frame_bytes), "image/jpeg")},
+        data={"session_id": "cam-session-1"},
+    )
+    assert f0.status_code == 200
+    assert f0.json()["alert_created"] is False
+
+    # Frame 2 confirms sustained No-Helmet violation -> creates record & alert
     f1 = client.post(
         "/api/detection/live",
         headers=auth_headers,
@@ -189,6 +210,7 @@ def test_live_detection_cooldown_and_alert_status_transitions(test_env, auth_hea
     assert j1["warning_active"] is True
     assert j1["alert_created"] is True
     assert j1["record_saved"] is True
+    assert j1["vehicle_detections"] == []
     alert_id = j1["alert"]["id"]
 
     # Immediate second frame hits cooldown -> still warns live, but NO duplicate alert/record!
@@ -228,14 +250,22 @@ def test_live_detection_cooldown_and_alert_status_transitions(test_env, auth_hea
     assert alerts_res["pending_count"] == 0
 
 
-def test_vehicle_image_capture_list_export_and_delete(test_env, auth_headers, monkeypatch):
+def test_bike_plate_capture_no_vehicle_boxes_and_fine_filing(test_env, auth_headers, monkeypatch):
     client = test_env["client"]
     img_bytes = _make_jpeg_bytes(400, 300)
+
+    # Verify cross-class overlap suppression keeps only higher-confidence detection
+    deduped = suppress_overlapping_detections([
+        RawDetection(label=LABEL_HELMET, raw_class="With Helmet", confidence=0.42, x1=100, y1=40, x2=180, y2=120),
+        RawDetection(label=LABEL_NO_HELMET, raw_class="Without Helmet", confidence=0.88, x1=104, y1=42, x2=178, y2=118),
+    ], iou_threshold=0.45)
+    assert len(deduped) == 1
+    assert deduped[0].label == LABEL_NO_HELMET
 
     _mock_ready_model(
         monkeypatch,
         lambda _frame: [
-            RawDetection(label=LABEL_NO_HELMET, raw_class="No Helmet", confidence=0.91, x1=150, y1=40, x2=220, y2=120),
+            RawDetection(label=LABEL_NO_HELMET, raw_class="Without Helmet", confidence=0.91, x1=150, y1=40, x2=220, y2=120),
         ],
     )
     monkeypatch.setattr(
@@ -245,6 +275,14 @@ def test_vehicle_image_capture_list_export_and_delete(test_env, auth_headers, mo
             RawDetection(label="Motorcycle", raw_class="motorcycle", confidence=0.89, x1=80, y1=110, x2=300, y2=270),
         ],
     )
+    monkeypatch.setattr(
+        plate_detector,
+        "predict_region",
+        lambda _region: [
+            RawDetection(label="License Plate", raw_class="license_plate", confidence=0.93, x1=60, y1=100, x2=160, y2=145),
+        ],
+    )
+    monkeypatch.setattr(plate_ocr, "read_plate", lambda _img: "KA01AB1234")
 
     resp = client.post(
         "/api/detection/image",
@@ -253,27 +291,45 @@ def test_vehicle_image_capture_list_export_and_delete(test_env, auth_headers, mo
     )
     assert resp.status_code == 200
     data = resp.json()
+    # Vehicles must NOT be indicated with bounding boxes
+    assert data["vehicle_detections"] == []
     assert data["vehicle_count"] == 1
     assert len(data["captured_vehicles"]) == 1
     vc = data["captured_vehicles"][0]
     assert vc["vehicle_type"] == "Motorcycle"
+    assert vc["plate_number"] == "KA01AB1234"
+    assert vc["plate_crop_source"] == "plate_detector"
+    assert vc["fine_status"] == "Pending Review"
     assert vc["alert_id"] == data["alert"]["id"]
     assert vc["cropped_image_url"]
 
-    # Cropped vehicle image is readable over protected media endpoint
+    # Enhanced cropped plate image is served cleanly
     crop_dl = client.get(vc["cropped_image_url"], headers=auth_headers)
     assert crop_dl.status_code == 200
     assert crop_dl.headers["content-type"].startswith("image/")
 
-    # Listing & filtering
-    vlist = client.get("/api/vehicles", headers=auth_headers, params={"vehicle_type": "Motorcycle"}).json()
-    assert vlist["total"] == 1
-    assert vlist["type_counts"]["Motorcycle"] == 1
+    # Officer verifies plate number & marks Fine Filed
+    patch_resp = client.patch(
+        f"/api/vehicles/{vc['id']}",
+        headers=auth_headers,
+        json={"plate_number": "KA01AB1234", "fine_status": "Fine Filed", "fine_notes": "MG Road Junction"},
+    )
+    assert patch_resp.status_code == 200
+    updated = patch_resp.json()
+    assert updated["fine_status"] == "Fine Filed"
+    assert updated["fine_notes"] == "MG Road Junction"
 
-    # CSV & JSON exports
+    # Filtering by fine_status
+    vlist = client.get("/api/vehicles", headers=auth_headers, params={"fine_status": "Fine Filed"}).json()
+    assert vlist["total"] == 1
+    assert vlist["fine_status_counts"]["Fine Filed"] == 1
+
+    # CSV & JSON exports include plate number and fine status
     v_csv = client.get("/api/vehicles/export", headers=auth_headers, params={"format": "csv"})
     assert v_csv.status_code == 200
-    assert "Motorcycle" in v_csv.content.decode("utf-8-sig")
+    csv_text = v_csv.content.decode("utf-8-sig")
+    assert "KA01AB1234" in csv_text
+    assert "Fine Filed" in csv_text
 
     v_json = client.get("/api/vehicles/export", headers=auth_headers, params={"format": "json"})
     assert v_json.status_code == 200

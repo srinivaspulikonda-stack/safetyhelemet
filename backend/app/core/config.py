@@ -40,19 +40,26 @@ class Settings(BaseSettings):
     default_admin_email: str = "admin@safetyhelmet.local"
     default_admin_password: str = "Admin@12345"
 
-    # YOLOv8 Model
+    # YOLOv8 Dual-Model Helmet Ensemble (primary + secondary rider model)
     model_path: str = "models/best.pt"
-    confidence_threshold: float = 0.35
+    secondary_helmet_model_path: str = "models/rider_helmet.pt"
+    confidence_threshold: float = 0.28
     iou_threshold: float = 0.45
+    helmet_imgsz_image: int = 640
+    helmet_imgsz_video: int = 480
+    helmet_imgsz_live: int = 480
     helmet_class_names: str = ""
     no_helmet_class_names: str = ""
 
-    # YOLOv8 Vehicle Detection Model (COCO pretrained yolov8n.pt)
+    # YOLOv8 Bike & Number Plate Capture Models (silent bike localization + clean plate crop)
     vehicle_model_path: str = "models/yolov8n.pt"
-    vehicle_confidence_threshold: float = 0.35
+    vehicle_confidence_threshold: float = 0.30
+    plate_model_path: str = "models/plate_detector.pt"
+    plate_confidence_threshold: float = 0.25
     vehicle_capture_cooldown_seconds: float = 15.0
     video_max_vehicle_captures: int = 10
     video_vehicle_cooldown_seconds: float = 4.0
+    live_violation_confirm_frames: int = 2
 
     # Upload limits (MB)
     max_image_size_mb: int = 10
@@ -90,6 +97,11 @@ class Settings(BaseSettings):
             return str(resolved)
 
     @property
+    def resolved_secondary_model_path(self) -> Path:
+        path = Path(self.secondary_helmet_model_path)
+        return path if path.is_absolute() else (BACKEND_DIR / path)
+
+    @property
     def resolved_vehicle_model_path(self) -> Path:
         path = Path(self.vehicle_model_path)
         return path if path.is_absolute() else (BACKEND_DIR / path)
@@ -97,6 +109,20 @@ class Settings(BaseSettings):
     @property
     def display_vehicle_model_path(self) -> str:
         resolved = self.resolved_vehicle_model_path
+        try:
+            rel = resolved.relative_to(BACKEND_DIR)
+            return f"backend/{rel.as_posix()}"
+        except ValueError:
+            return str(resolved)
+
+    @property
+    def resolved_plate_model_path(self) -> Path:
+        path = Path(self.plate_model_path)
+        return path if path.is_absolute() else (BACKEND_DIR / path)
+
+    @property
+    def display_plate_model_path(self) -> str:
+        resolved = self.resolved_plate_model_path
         try:
             rel = resolved.relative_to(BACKEND_DIR)
             return f"backend/{rel.as_posix()}"

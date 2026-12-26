@@ -1,6 +1,6 @@
 import {
   AlertTriangle,
-  Car,
+  CreditCard,
   Download,
   Film,
   HardHat,
@@ -21,6 +21,7 @@ import { Toast } from '../components/common/Toast';
 import { useModelStatus } from '../hooks/useModelStatus';
 import { downloadProtectedFile, extractApiError } from '../services/api';
 import { detectionService } from '../services/detectionService';
+import { playViolationBeep, unlockAlertAudio } from '../utils/sound';
 
 const ALLOWED_EXTS = ['mp4', 'avi', 'mov'];
 
@@ -75,6 +76,7 @@ export function VideoDetectionPage() {
 
   const handleProcess = async () => {
     if (!selectedFile) return;
+    unlockAlertAudio();
     setProcessing(true);
     setError('');
     setResult(null);
@@ -88,6 +90,9 @@ export function VideoDetectionPage() {
       });
       setResult(data);
       window.dispatchEvent(new Event('shdms:alerts-updated'));
+      if (data.no_helmet_count > 0) {
+        playViolationBeep({ cooldownMs: 500 });
+      }
       setToast({
         type: data.no_helmet_count > 0 ? 'error' : 'success',
         message:
@@ -320,10 +325,10 @@ export function VideoDetectionPage() {
               accent="orange"
             />
             <StatCard
-              title="Vehicles Captured"
+              title="Plates Captured"
               value={result.vehicles_captured || 0}
-              subtitle={`${result.vehicle_frame_detections || 0} frame hits`}
-              icon={Car}
+              subtitle="Saved for fine filing"
+              icon={CreditCard}
               accent="navy"
             />
           </div>

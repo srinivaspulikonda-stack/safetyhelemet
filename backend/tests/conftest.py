@@ -23,6 +23,7 @@ from app.database.connection import get_db
 from app.main import create_app
 from app.models import Admin
 from app.services.alert_service import live_cooldown_tracker
+from app.services.detection_service import live_violation_confirmer
 from app.services.vehicle_service import vehicle_cooldown_tracker
 
 
@@ -71,6 +72,7 @@ def test_env(tmp_path: Path, monkeypatch):
 
     token_revocation_store.clear()
     live_cooldown_tracker.clear()
+    live_violation_confirmer.clear()
     vehicle_cooldown_tracker.clear()
 
     app = create_app()

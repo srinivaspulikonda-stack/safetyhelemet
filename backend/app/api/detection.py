@@ -30,7 +30,7 @@ from app.services.detection_service import (
     process_live_frame,
     process_video_detection,
 )
-from app.services.detector import helmet_detector, vehicle_detector
+from app.services.detector import helmet_detector, plate_detector, plate_ocr, vehicle_detector
 
 router = APIRouter(prefix="/detection", tags=["Detection"])
 
@@ -41,11 +41,15 @@ def model_status(
 ) -> ModelStatusResponse:
     helmet_status = helmet_detector.get_status()
     veh_status = vehicle_detector.get_status()
+    plt_status = plate_detector.get_status()
     return ModelStatusResponse(
         **helmet_status,
         vehicle_model_configured=bool(veh_status["vehicle_model_configured"]),
         vehicle_model_path=str(veh_status["vehicle_model_path"]),
         vehicle_classes=list(veh_status["vehicle_classes"]),
+        plate_model_configured=bool(plt_status["plate_model_configured"]),
+        plate_model_path=str(plt_status["plate_model_path"]),
+        ocr_available=plate_ocr.is_available(),
     )
 
 

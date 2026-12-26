@@ -20,8 +20,8 @@ const PAGE_TITLES = {
     subtitle: 'Monitor webcam streams with helmet and vehicle capture alerts',
   },
   '/vehicles': {
-    title: 'Captured Vehicles Gallery',
-    subtitle: 'View, download, export, and manage captured vehicle snapshots and crops',
+    title: 'Bike Number Plates & Fine Filing',
+    subtitle: 'Enhanced motorcycle license plates, OCR verification, and challan filing evidence',
   },
   '/alerts': {
     title: 'Safety Alerts Management',

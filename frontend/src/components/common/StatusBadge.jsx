@@ -10,6 +10,9 @@ const STATUS_MAP = {
   Image: 'bg-slate-100 text-slate-700 border-slate-200',
   Video: 'bg-indigo-50 text-indigo-700 border-indigo-200',
   'Live Camera': 'bg-orange-50 text-orange-700 border-orange-200',
+  'Pending Review': 'bg-amber-50 text-amber-800 border-amber-200',
+  'Fine Filed': 'bg-red-50 text-red-700 border-red-200',
+  Dismissed: 'bg-slate-100 text-slate-600 border-slate-200',
   Motorcycle: 'bg-blue-50 text-blue-700 border-blue-200',
   Car: 'bg-sky-50 text-sky-700 border-sky-200',
   Truck: 'bg-cyan-50 text-cyan-700 border-cyan-200',
@@ -25,11 +28,11 @@ export function StatusBadge({ value }) {
     >
       <span
         className={`h-1.5 w-1.5 rounded-full ${
-          value === 'Violation' || value === 'No Helmet'
+          value === 'Violation' || value === 'No Helmet' || value === 'Fine Filed'
             ? 'bg-red-600'
             : value === 'Compliant' || value === 'Helmet' || value === 'Resolved'
               ? 'bg-emerald-600'
-              : value === 'Pending' || value === 'Live Camera'
+              : value === 'Pending' || value === 'Pending Review' || value === 'Live Camera'
                 ? 'bg-orange-500'
                 : value === 'Reviewed' || value === 'Video' || ['Motorcycle', 'Car', 'Truck', 'Bus', 'Bicycle'].includes(value)
                   ? 'bg-blue-600'

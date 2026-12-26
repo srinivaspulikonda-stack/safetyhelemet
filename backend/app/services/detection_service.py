@@ -37,20 +37,47 @@ from app.schemas.detection import (
 )
 from app.services.alert_service import create_safety_alert, live_cooldown_tracker
 from app.services.detector import (
+    ExtractedPlateEvidence,
     ModelNotConfiguredError,
     RawDetection,
     SimpleIoUTracker,
     calculate_compliance,
     draw_detections,
+    extract_bike_plate_evidence,
     helmet_detector,
     transcode_to_h264,
     vehicle_detector,
 )
 from app.services.vehicle_service import (
-    save_vehicle_capture,
+    save_plate_evidence,
     serialize_vehicle,
     vehicle_cooldown_tracker,
 )
+import threading
+
+
+class _LiveViolationConfirmer:
+    """Requires consecutive No-Helmet frames before raising a live alert (reduces flicker)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._streaks: dict[str, int] = {}
+
+    def update(self, session_key: str, has_violation: bool, required_frames: int) -> bool:
+        with self._lock:
+            if not has_violation:
+                self._streaks[session_key] = 0
+                return False
+            streak = self._streaks.get(session_key, 0) + 1
+            self._streaks[session_key] = streak
+            return streak >= max(1, required_frames)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._streaks.clear()
+
+
+live_violation_confirmer = _LiveViolationConfirmer()
 from app.services.storage import (
     db_path_to_api_url,
     new_processed_path,
@@ -189,8 +216,8 @@ async def process_image_detection(upload: UploadFile, db: Session) -> ImageDetec
         )
 
     try:
-        raw_detections = helmet_detector.predict_frame(frame)
-        vehicle_dets = vehicle_detector.predict_frame(frame)
+        raw_detections = helmet_detector.predict_frame(frame, imgsz=settings.helmet_imgsz_image)
+        bike_dets = vehicle_detector.predict_frame(frame)
     except ModelNotConfiguredError as exc:
         safe_delete_db_file(orig_rel)
         raise HTTPException(
@@ -210,9 +237,10 @@ async def process_image_detection(upload: UploadFile, db: Session) -> ImageDetec
     compliance = calculate_compliance(helmet_count, total_workers)
     violation_status = _violation_status_for(total_workers, no_helmet_count)
 
-    annotated = draw_detections(frame, raw_detections, vehicle_detections=vehicle_dets)
+    # Clean evidence image: ONLY Helmet (Green) and No Helmet (Red) boxes — no vehicle boxes!
+    annotated = draw_detections(frame, raw_detections)
     proc_abs, proc_rel = new_processed_path("img_det", ".jpg")
-    saved_ok = cv2.imwrite(str(proc_abs), annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    saved_ok = cv2.imwrite(str(proc_abs), annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
     if not saved_ok:
         safe_delete_db_file(orig_rel)
         raise HTTPException(
@@ -242,24 +270,28 @@ async def process_image_detection(upload: UploadFile, db: Session) -> ImageDetec
             alert_message=ALERT_MESSAGE,
         )
 
-    saved_vehicles = [
-        save_vehicle_capture(
+    plate_evidences = extract_bike_plate_evidence(
+        frame,
+        bike_dets,
+        has_violation=(no_helmet_count > 0),
+    )
+    saved_plates = [
+        save_plate_evidence(
             db,
-            frame_bgr=frame,
-            det=vdet,
+            evidence=ev,
             source_type=DetectionType.IMAGE.value,
             full_frame_rel_path=proc_rel,
             detection_id=record.id,
             alert_id=created_alert.id if created_alert else None,
         )
-        for vdet in vehicle_dets
+        for ev in plate_evidences
     ]
 
     db.commit()
     db.refresh(record)
     if created_alert is not None:
         db.refresh(created_alert)
-    for vc in saved_vehicles:
+    for vc in saved_plates:
         db.refresh(vc)
 
     proc_url = db_path_to_api_url(proc_rel) or ""
@@ -276,9 +308,9 @@ async def process_image_detection(upload: UploadFile, db: Session) -> ImageDetec
         processed_image_url=proc_url,
         processed_filename=proc_abs.name,
         detections=_to_bbox_schemas(raw_detections, width, height),
-        vehicle_count=len(vehicle_dets),
-        vehicle_detections=_to_bbox_schemas(vehicle_dets, width, height),
-        captured_vehicles=[serialize_vehicle(vc) for vc in saved_vehicles],
+        vehicle_count=len(saved_plates),
+        vehicle_detections=[],  # Vehicles are intentionally NOT indicated with boxes
+        captured_vehicles=[serialize_vehicle(vc) for vc in saved_plates],
         alert=_serialize_alert_summary(created_alert) if created_alert else None,
         created_at=record.created_at,
     )
@@ -327,7 +359,7 @@ async def process_video_detection(
     max_alerts = settings.video_max_alerts
 
     last_vehicle_dets: List[RawDetection] = []
-    pending_vehicle_captures: List[tuple[np.ndarray, RawDetection, str]] = []
+    pending_plate_captures: List[tuple[ExtractedPlateEvidence, str]] = []
     vehicle_frame_dets = 0
     last_vehicle_cap_sec = -1e9
     veh_cooldown_sec = settings.video_vehicle_cooldown_seconds
@@ -363,7 +395,7 @@ async def process_video_detection(
             run_inference = (frame_idx % stride == 0)
             if run_inference:
                 try:
-                    raw_dets = helmet_detector.predict_frame(frame)
+                    raw_dets = helmet_detector.predict_frame(frame, imgsz=settings.helmet_imgsz_video)
                     last_vehicle_dets = vehicle_detector.predict_frame(frame)
                 except ModelNotConfiguredError as exc:
                     raise HTTPException(
@@ -385,7 +417,8 @@ async def process_video_detection(
                     confidence_sum += det.confidence
                     confidence_count += 1
 
-                annotated = draw_detections(frame, last_detections, vehicle_detections=last_vehicle_dets)
+                # Only draw Helmet / No Helmet boxes — never indicate vehicles on video!
+                annotated = draw_detections(frame, last_detections)
                 video_time_sec = frame_idx / fps
                 current_alert_snap: Optional[str] = None
                 if (
@@ -394,29 +427,35 @@ async def process_video_detection(
                     and (video_time_sec - last_alert_time_sec) >= alert_cooldown_sec
                 ):
                     snap_abs, snap_rel = new_processed_path("vid_alert", ".jpg")
-                    if cv2.imwrite(str(snap_abs), annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 88]):
+                    if cv2.imwrite(str(snap_abs), annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 92]):
                         alert_snapshot_paths.append(snap_rel)
                         current_alert_snap = snap_rel
                         last_alert_time_sec = video_time_sec
 
                 if (
-                    last_vehicle_dets
-                    and len(pending_vehicle_captures) < max_veh_caps
+                    (last_vehicle_dets or frame_nh > 0)
+                    and len(pending_plate_captures) < max_veh_caps
                     and (video_time_sec - last_vehicle_cap_sec) >= veh_cooldown_sec
                 ):
-                    veh_full_rel = current_alert_snap
-                    if veh_full_rel is None:
-                        v_abs, v_rel = new_processed_path("vid_veh", ".jpg")
-                        if cv2.imwrite(str(v_abs), annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 88]):
-                            veh_full_rel = v_rel
-                    if veh_full_rel is not None:
-                        for vdet in last_vehicle_dets:
-                            if len(pending_vehicle_captures) >= max_veh_caps:
-                                break
-                            pending_vehicle_captures.append((frame.copy(), vdet, veh_full_rel))
-                        last_vehicle_cap_sec = video_time_sec
+                    plate_hits = extract_bike_plate_evidence(
+                        frame,
+                        last_vehicle_dets,
+                        has_violation=(frame_nh > 0),
+                    )
+                    if plate_hits:
+                        veh_full_rel = current_alert_snap
+                        if veh_full_rel is None:
+                            v_abs, v_rel = new_processed_path("vid_ev", ".jpg")
+                            if cv2.imwrite(str(v_abs), annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 92]):
+                                veh_full_rel = v_rel
+                        if veh_full_rel is not None:
+                            for ev in plate_hits:
+                                if len(pending_plate_captures) >= max_veh_caps:
+                                    break
+                                pending_plate_captures.append((ev, veh_full_rel))
+                            last_vehicle_cap_sec = video_time_sec
             else:
-                annotated = draw_detections(frame, last_detections, vehicle_detections=last_vehicle_dets)
+                annotated = draw_detections(frame, last_detections)
 
             writer.write(annotated)
             frame_idx += 1
@@ -428,7 +467,7 @@ async def process_video_detection(
         proc_abs.unlink(missing_ok=True)
         for snap in alert_snapshot_paths:
             safe_delete_db_file(snap)
-        for _vf, _vd, v_rel in pending_vehicle_captures:
+        for _ev, v_rel in pending_plate_captures:
             safe_delete_db_file(v_rel)
         safe_delete_db_file(orig_rel)
         raise
@@ -441,7 +480,7 @@ async def process_video_detection(
         raw_tmp_abs.unlink(missing_ok=True)
         for snap in alert_snapshot_paths:
             safe_delete_db_file(snap)
-        for _vf, _vd, v_rel in pending_vehicle_captures:
+        for _ev, v_rel in pending_plate_captures:
             safe_delete_db_file(v_rel)
         safe_delete_db_file(orig_rel)
         raise HTTPException(
@@ -494,12 +533,11 @@ async def process_video_detection(
 
     saved_video_vehicles = []
     first_alert_id = created_alerts[0].id if created_alerts else None
-    for v_frame, v_det, v_full_rel in pending_vehicle_captures:
+    for ev, v_full_rel in pending_plate_captures:
         saved_video_vehicles.append(
-            save_vehicle_capture(
+            save_plate_evidence(
                 db,
-                frame_bgr=v_frame,
-                det=v_det,
+                evidence=ev,
                 source_type=DetectionType.VIDEO.value,
                 full_frame_rel_path=v_full_rel,
                 detection_id=record.id,
@@ -563,8 +601,7 @@ async def process_live_frame(
     height, width = frame.shape[:2]
 
     try:
-        raw_detections = helmet_detector.predict_frame(frame)
-        vehicle_dets = vehicle_detector.predict_frame(frame)
+        raw_detections = helmet_detector.predict_frame(frame, imgsz=settings.helmet_imgsz_live)
     except ModelNotConfiguredError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -584,10 +621,18 @@ async def process_live_frame(
 
     clean_session = (session_id or "default")[:64]
     session_key = f"{admin_id}:{clean_session}"
+
+    # Temporal confirmation suppresses 1-frame false-positive flicker alerts
+    confirmed_violation = live_violation_confirmer.update(
+        session_key,
+        has_violation=(no_helmet_count > 0),
+        required_frames=settings.live_violation_confirm_frames,
+    )
+
     should_save_record, should_create_alert, cooldown_active, cooldown_remaining = (
         live_cooldown_tracker.evaluate(
             session_key,
-            has_violation=no_helmet_count > 0,
+            has_violation=confirmed_violation,
             has_detections=total_workers > 0,
             alert_cooldown_seconds=settings.live_alert_cooldown_seconds,
             record_interval_seconds=settings.live_record_interval_seconds,
@@ -598,12 +643,13 @@ async def process_live_frame(
     created_alert: Optional[SafetyAlert] = None
     saved_proc_url: Optional[str] = None
     saved_proc_rel: Optional[str] = None
-    saved_vehicles = []
+    saved_plates = []
 
     if should_save_record:
-        annotated = draw_detections(frame, raw_detections, vehicle_detections=vehicle_dets)
+        # Clean evidence frame: ONLY Helmet (Green) and No Helmet (Red) boxes!
+        annotated = draw_detections(frame, raw_detections)
         snap_abs, snap_rel = new_processed_path("live_det", ".jpg")
-        saved_ok = cv2.imwrite(str(snap_abs), annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+        saved_ok = cv2.imwrite(str(snap_abs), annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
         saved_proc_rel = snap_rel if saved_ok else None
 
         record = DetectionRecord(
@@ -629,36 +675,53 @@ async def process_live_frame(
                 alert_message=ALERT_MESSAGE,
             )
 
-    should_capture_vehicles = bool(vehicle_dets) and vehicle_cooldown_tracker.should_capture(
-        session_key,
-        cooldown_seconds=settings.vehicle_capture_cooldown_seconds,
-        force=should_create_alert,
+    # Fast path: only run heavy bike locator + plate OCR when violation triggers
+    # or when plate scan cooldown allows (keeps live helmet tracking ~80-120ms on CPU!)
+    should_scan_plates = should_create_alert or (
+        confirmed_violation
+        and vehicle_cooldown_tracker.should_capture(
+            session_key,
+            cooldown_seconds=settings.vehicle_capture_cooldown_seconds,
+            force=False,
+        )
     )
-    if should_capture_vehicles:
-        veh_full_rel = saved_proc_rel
-        if veh_full_rel is None:
-            annotated = draw_detections(frame, raw_detections, vehicle_detections=vehicle_dets)
-            v_abs, v_rel = new_processed_path("live_veh", ".jpg")
-            if cv2.imwrite(str(v_abs), annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 88]):
-                veh_full_rel = v_rel
-        for vdet in vehicle_dets:
-            saved_vehicles.append(
-                save_vehicle_capture(
-                    db,
-                    frame_bgr=frame,
-                    det=vdet,
-                    source_type=DetectionType.LIVE_CAMERA.value,
-                    full_frame_rel_path=veh_full_rel,
-                    detection_id=saved_record_id,
-                    alert_id=created_alert.id if created_alert else None,
-                )
+    if should_scan_plates:
+        if should_create_alert:
+            vehicle_cooldown_tracker.should_capture(
+                session_key,
+                cooldown_seconds=settings.vehicle_capture_cooldown_seconds,
+                force=True,
             )
+        bike_dets = vehicle_detector.predict_frame(frame)
+        plate_evidences = extract_bike_plate_evidence(
+            frame,
+            bike_dets,
+            has_violation=confirmed_violation,
+        )
+        if plate_evidences:
+            veh_full_rel = saved_proc_rel
+            if veh_full_rel is None:
+                annotated = draw_detections(frame, raw_detections)
+                v_abs, v_rel = new_processed_path("live_ev", ".jpg")
+                if cv2.imwrite(str(v_abs), annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 92]):
+                    veh_full_rel = v_rel
+            for ev in plate_evidences:
+                saved_plates.append(
+                    save_plate_evidence(
+                        db,
+                        evidence=ev,
+                        source_type=DetectionType.LIVE_CAMERA.value,
+                        full_frame_rel_path=veh_full_rel,
+                        detection_id=saved_record_id,
+                        alert_id=created_alert.id if created_alert else None,
+                    )
+                )
 
-    if should_save_record or saved_vehicles:
+    if should_save_record or saved_plates:
         db.commit()
         if created_alert is not None:
             db.refresh(created_alert)
-        for vc in saved_vehicles:
+        for vc in saved_plates:
             db.refresh(vc)
 
     processing_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -671,10 +734,10 @@ async def process_live_frame(
         compliance_percentage=compliance,
         violation_status=violation_status,
         detections=_to_bbox_schemas(raw_detections, width, height),
-        vehicle_count=len(vehicle_dets),
-        vehicle_detections=_to_bbox_schemas(vehicle_dets, width, height),
-        vehicle_captured=bool(saved_vehicles),
-        captured_vehicles=[serialize_vehicle(vc) for vc in saved_vehicles],
+        vehicle_count=len(saved_plates),
+        vehicle_detections=[],  # Vehicles are intentionally NOT indicated with boxes
+        vehicle_captured=bool(saved_plates),
+        captured_vehicles=[serialize_vehicle(vc) for vc in saved_plates],
         warning_active=no_helmet_count > 0,
         warning_message=ALERT_MESSAGE if no_helmet_count > 0 else None,
         record_saved=saved_record_id is not None,

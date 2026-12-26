@@ -21,6 +21,9 @@ class ModelStatusResponse(BaseModel):
     vehicle_model_configured: bool = False
     vehicle_model_path: str = "backend/models/yolov8n.pt"
     vehicle_classes: List[str] = Field(default_factory=list)
+    plate_model_configured: bool = False
+    plate_model_path: str = "backend/models/plate_detector.pt"
+    ocr_available: bool = False
 
 
 class BoundingBoxDetection(BaseModel):

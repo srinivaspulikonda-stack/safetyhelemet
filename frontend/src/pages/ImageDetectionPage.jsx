@@ -1,6 +1,6 @@
 import {
   AlertTriangle,
-  Car,
+  CreditCard,
   Download,
   HardHat,
   ImagePlus,
@@ -21,6 +21,7 @@ import { Toast } from '../components/common/Toast';
 import { useModelStatus } from '../hooks/useModelStatus';
 import { downloadProtectedFile, extractApiError } from '../services/api';
 import { detectionService } from '../services/detectionService';
+import { playViolationBeep, unlockAlertAudio } from '../utils/sound';
 
 const ALLOWED_TYPES = ['image/jpeg', 'image/jpg', 'image/png'];
 
@@ -72,6 +73,7 @@ export function ImageDetectionPage() {
 
   const handleDetect = async () => {
     if (!selectedFile) return;
+    unlockAlertAudio();
     setProcessing(true);
     setError('');
     setResult(null);
@@ -79,6 +81,9 @@ export function ImageDetectionPage() {
       const data = await detectionService.detectImage(selectedFile);
       setResult(data);
       window.dispatchEvent(new Event('shdms:alerts-updated'));
+      if (data.no_helmet_count > 0) {
+        playViolationBeep({ cooldownMs: 500 });
+      }
       setToast({
         type: data.no_helmet_count > 0 ? 'error' : 'success',
         message:
@@ -287,10 +292,10 @@ export function ImageDetectionPage() {
               accent="red"
             />
             <StatCard
-              title="Vehicles"
+              title="Plates Captured"
               value={result.vehicle_count || 0}
-              subtitle="Captured & cropped"
-              icon={Car}
+              subtitle="Enhanced for fine filing"
+              icon={CreditCard}
               accent="navy"
             />
             <StatCard
@@ -310,42 +315,47 @@ export function ImageDetectionPage() {
           {result.captured_vehicles?.length > 0 && (
             <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-5">
               <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2 mb-3">
-                <Car className="h-4 w-4 text-blue-600" />
-                Captured Vehicle Images ({result.captured_vehicles.length})
+                <CreditCard className="h-4 w-4 text-orange-500" />
+                Captured Bike Number Plates for Fine Filing ({result.captured_vehicles.length})
               </h3>
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 {result.captured_vehicles.map((vc) => (
                   <div
                     key={vc.id}
-                    className="rounded-lg border border-slate-200 overflow-hidden bg-slate-50 flex flex-col"
+                    className="rounded-xl border border-slate-200 overflow-hidden bg-slate-50 flex flex-col"
                   >
-                    <div className="aspect-video bg-slate-950 overflow-hidden">
+                    <div className="aspect-video bg-slate-950 overflow-hidden p-2 flex items-center justify-center">
                       <AuthImage
                         src={vc.cropped_image_url || vc.captured_image_url}
-                        alt={`${vc.vehicle_type} #${vc.id}`}
-                        className="w-full h-full object-cover"
+                        alt={`Bike number plate #${vc.id}`}
+                        className="max-h-full max-w-full object-contain rounded"
                         fallbackText="N/A"
                       />
                     </div>
-                    <div className="p-2.5 space-y-2">
+                    <div className="p-3 space-y-2">
                       <div className="flex items-center justify-between gap-2">
-                        <StatusBadge value={vc.vehicle_type} />
-                        <span className="text-xs font-bold text-slate-800">
-                          {Number(vc.confidence).toFixed(1)}%
+                        <span className="font-mono text-xs font-extrabold tracking-wider bg-amber-50 border border-amber-300 rounded px-2 py-0.5 truncate">
+                          {vc.plate_number || 'VERIFY PLATE'}
                         </span>
+                        <StatusBadge value={vc.fine_status || 'Pending Review'} />
                       </div>
+                      <p className="text-[11px] text-slate-500">
+                        {vc.plate_crop_source === 'plate_detector'
+                          ? 'Dedicated Plate Detector + Enhanced'
+                          : 'Rear Motorcycle Region Crop'}
+                      </p>
                       <button
                         type="button"
                         onClick={() =>
                           downloadProtectedFile(
                             vc.cropped_image_url || vc.captured_image_url,
-                            vc.cropped_filename || `vehicle_${vc.id}.jpg`
+                            vc.cropped_filename || `plate_${vc.id}.jpg`
                           )
                         }
-                        className="w-full inline-flex items-center justify-center gap-1 px-2 py-1 rounded-md bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold cursor-pointer"
+                        className="w-full inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-md bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
                       >
-                        <Download className="h-3 w-3" />
-                        Download
+                        <Download className="h-3.5 w-3.5" />
+                        Download Plate Image
                       </button>
                     </div>
                   </div>

@@ -28,8 +28,11 @@ export function ModelStatusBanner({ status, loading, onRefresh, compact = false 
                   • Classes: {[...status.mapped_helmet_classes, ...status.mapped_no_helmet_classes].join(', ')}
                 </>
               )}
-              {status.vehicle_model_configured && (
-                <> • Vehicle Capture: {status.vehicle_model_path}</>
+              {status.plate_model_configured && (
+                <>
+                  {' '}
+                  • Plate Capture Ready{status.ocr_available ? ' + OCR' : ''}
+                </>
               )}
             </span>
           </div>

@@ -5,6 +5,10 @@ export const vehicleService = {
     const { data } = await api.get('/vehicles', { params });
     return data;
   },
+  async updatePlateFine(id, payload) {
+    const { data } = await api.patch(`/vehicles/${id}`, payload);
+    return data;
+  },
   async deleteVehicle(id) {
     const { data } = await api.delete(`/vehicles/${id}`);
     return data;

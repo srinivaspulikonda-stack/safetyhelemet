@@ -1,14 +1,16 @@
 import {
   AlertTriangle,
-  Bike,
-  Bus,
-  Car,
+  CheckCircle2,
+  Clock,
+  CreditCard,
   Download,
+  FileText,
   Filter,
   RefreshCw,
+  ScanText,
   Trash2,
-  Truck,
   X,
+  XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { AuthImage } from '../components/common/AuthImage';
@@ -26,57 +28,96 @@ export function VehiclesPage() {
     items: [],
     total: 0,
     type_counts: {},
+    fine_status_counts: {},
     page: 1,
     total_pages: 1,
   });
-  const [typeFilter, setTypeFilter] = useState('All');
+  const [fineFilter, setFineFilter] = useState('All');
   const [sourceFilter, setSourceFilter] = useState('All');
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
   const [preview, setPreview] = useState(null);
   const [viewMode, setViewMode] = useState('crop'); // 'crop' | 'full'
+  const [editPlate, setEditPlate] = useState('');
+  const [editNotes, setEditNotes] = useState('');
+  const [savingFine, setSavingFine] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [clearModalOpen, setClearModalOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState('');
   const [toast, setToast] = useState(null);
 
-  const fetchVehicles = useCallback(async () => {
+  const fetchPlates = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
       const res = await vehicleService.getVehicles({
-        vehicle_type: typeFilter !== 'All' ? typeFilter : undefined,
+        fine_status: fineFilter !== 'All' ? fineFilter : undefined,
         source_type: sourceFilter !== 'All' ? sourceFilter : undefined,
         page,
         page_size: 16,
       });
       setData(res);
     } catch (err) {
-      setError(extractApiError(err, 'Failed to load captured vehicles.'));
+      setError(extractApiError(err, 'Failed to load captured bike number plates.'));
     } finally {
       setLoading(false);
     }
-  }, [typeFilter, sourceFilter, page]);
+  }, [fineFilter, sourceFilter, page]);
 
   useEffect(() => {
-    fetchVehicles();
-  }, [fetchVehicles]);
+    fetchPlates();
+  }, [fetchPlates]);
+
+  const openReviewModal = (item) => {
+    setPreview(item);
+    setViewMode('crop');
+    setEditPlate(item.plate_number || '');
+    setEditNotes(item.fine_notes || '');
+  };
+
+  const handleSaveFine = async (newStatus) => {
+    if (!preview) return;
+    setSavingFine(true);
+    try {
+      const updated = await vehicleService.updatePlateFine(preview.id, {
+        plate_number: editPlate.trim() || undefined,
+        fine_status: newStatus || preview.fine_status,
+        fine_notes: editNotes.trim(),
+      });
+      setPreview(updated);
+      setToast({
+        type: 'success',
+        message: `Evidence #${updated.id} updated (${updated.fine_status}).`,
+      });
+      await fetchPlates();
+    } catch (err) {
+      setToast({ type: 'error', message: extractApiError(err, 'Failed to update fine record.') });
+    } finally {
+      setSavingFine(false);
+    }
+  };
 
   const handleExport = async (format) => {
     setExporting(true);
     try {
       await vehicleService.exportVehicles(
         {
-          vehicle_type: typeFilter !== 'All' ? typeFilter : undefined,
+          fine_status: fineFilter !== 'All' ? fineFilter : undefined,
           source_type: sourceFilter !== 'All' ? sourceFilter : undefined,
         },
         format
       );
-      setToast({ type: 'success', message: `Vehicle captures exported as ${format.toUpperCase()}.` });
+      setToast({
+        type: 'success',
+        message: `Bike number plate fine records exported as ${format.toUpperCase()}.`,
+      });
     } catch (err) {
-      setToast({ type: 'error', message: extractApiError(err, `Failed to export ${format.toUpperCase()}.`) });
+      setToast({
+        type: 'error',
+        message: extractApiError(err, `Failed to export ${format.toUpperCase()}.`),
+      });
     } finally {
       setExporting(false);
     }
@@ -87,22 +128,22 @@ export function VehiclesPage() {
     try {
       if (clearModalOpen) {
         const res = await vehicleService.clearVehicles({
-          vehicle_type: typeFilter !== 'All' ? typeFilter : undefined,
+          fine_status: fineFilter !== 'All' ? fineFilter : undefined,
           source_type: sourceFilter !== 'All' ? sourceFilter : undefined,
         });
-        setToast({ type: 'success', message: res.message || 'Captured vehicles cleared.' });
+        setToast({ type: 'success', message: res.message || 'Plate evidence cleared.' });
         setClearModalOpen(false);
         setPreview(null);
         setPage(1);
       } else if (deleteTarget) {
         await vehicleService.deleteVehicle(deleteTarget.id);
-        setToast({ type: 'success', message: `Vehicle capture #${deleteTarget.id} deleted.` });
+        setToast({ type: 'success', message: `Plate evidence #${deleteTarget.id} deleted.` });
         if (preview?.id === deleteTarget.id) setPreview(null);
         setDeleteTarget(null);
       }
-      await fetchVehicles();
+      await fetchPlates();
     } catch (err) {
-      setToast({ type: 'error', message: extractApiError(err, 'Failed to delete vehicle capture.') });
+      setToast({ type: 'error', message: extractApiError(err, 'Failed to delete record.') });
     } finally {
       setDeleting(false);
     }
@@ -113,22 +154,53 @@ export function VehiclesPage() {
     try {
       await downloadProtectedFile(url, fallbackName);
     } catch (err) {
-      setToast({ type: 'error', message: extractApiError(err, 'Failed to download vehicle image.') });
+      setToast({ type: 'error', message: extractApiError(err, 'Failed to download image.') });
     }
   };
 
-  const counts = data.type_counts || {};
-  const totalAll = Object.values(counts).reduce((sum, n) => sum + Number(n || 0), 0);
+  const fCounts = data.fine_status_counts || {};
+  const totalAll = Object.values(fCounts).reduce((sum, n) => sum + Number(n || 0), 0);
+  const ocrDetectedOnPage = data.items.filter((i) => Boolean(i.plate_number)).length;
 
   return (
     <div className="space-y-6">
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-        <StatCard title="Total Captured" value={totalAll} subtitle="All vehicle snapshots" icon={Car} accent="navy" />
-        <StatCard title="Motorcycles" value={counts.Motorcycle || 0} subtitle="Two-wheelers" icon={Bike} accent="orange" />
-        <StatCard title="Cars" value={counts.Car || 0} subtitle="Passenger vehicles" icon={Car} accent="navy" />
-        <StatCard title="Trucks" value={counts.Truck || 0} subtitle="Site/heavy trucks" icon={Truck} accent="amber" />
-        <StatCard title="Buses & Bikes" value={(counts.Bus || 0) + (counts.Bicycle || 0)} subtitle="Bus & bicycle captures" icon={Bus} accent="green" />
+        <StatCard
+          title="Total Plates"
+          value={totalAll}
+          subtitle="Captured evidence"
+          icon={CreditCard}
+          accent="navy"
+        />
+        <StatCard
+          title="Pending Review"
+          value={fCounts['Pending Review'] || 0}
+          subtitle="Awaiting fine filing"
+          icon={Clock}
+          accent="amber"
+        />
+        <StatCard
+          title="Fines Filed"
+          value={fCounts['Fine Filed'] || 0}
+          subtitle="Issued challans"
+          icon={CheckCircle2}
+          accent="red"
+        />
+        <StatCard
+          title="Dismissed"
+          value={fCounts.Dismissed || 0}
+          subtitle="Not actionable"
+          icon={XCircle}
+          accent="green"
+        />
+        <StatCard
+          title="OCR Readable"
+          value={ocrDetectedOnPage}
+          subtitle="On current page"
+          icon={ScanText}
+          accent="orange"
+        />
       </div>
 
       {/* Filters & Export/Delete Toolbar */}
@@ -139,19 +211,17 @@ export function VehiclesPage() {
             Filters:
           </div>
           <select
-            value={typeFilter}
+            value={fineFilter}
             onChange={(e) => {
-              setTypeFilter(e.target.value);
+              setFineFilter(e.target.value);
               setPage(1);
             }}
             className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-orange-500"
           >
-            <option value="All">All Vehicle Types</option>
-            <option value="Motorcycle">Motorcycle</option>
-            <option value="Car">Car</option>
-            <option value="Truck">Truck</option>
-            <option value="Bus">Bus</option>
-            <option value="Bicycle">Bicycle</option>
+            <option value="All">All Fine Statuses</option>
+            <option value="Pending Review">Pending Review</option>
+            <option value="Fine Filed">Fine Filed</option>
+            <option value="Dismissed">Dismissed</option>
           </select>
           <select
             value={sourceFilter}
@@ -194,11 +264,11 @@ export function VehiclesPage() {
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-200 text-red-700 hover:bg-red-50 disabled:opacity-40 text-xs font-semibold cursor-pointer disabled:cursor-not-allowed"
           >
             <Trash2 className="h-3.5 w-3.5" />
-            {typeFilter !== 'All' || sourceFilter !== 'All' ? 'Delete Filtered' : 'Clear All'}
+            {fineFilter !== 'All' || sourceFilter !== 'All' ? 'Delete Filtered' : 'Clear All'}
           </button>
           <button
             type="button"
-            onClick={fetchVehicles}
+            onClick={fetchPlates}
             disabled={loading}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
           >
@@ -215,15 +285,15 @@ export function VehiclesPage() {
         </div>
       )}
 
-      {/* Gallery Grid */}
+      {/* Plate Evidence Grid */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-5">
         {loading ? (
-          <LoadingSpinner label="Loading captured vehicle images..." />
+          <LoadingSpinner label="Loading captured bike number plates..." />
         ) : data.items.length === 0 ? (
           <EmptyState
-            icon={Car}
-            title="No vehicle images captured yet"
-            description="Vehicles (Motorcycle, Car, Truck, Bus, Bicycle) detected in Image, Video, or Live Camera feeds are cropped and saved here automatically."
+            icon={CreditCard}
+            title="No bike number plates captured yet"
+            description="When a motorcycle/bike or no-helmet violation is detected, the bike's license plate is isolated, upscaled, sharpened, read via OCR, and stored here for fine filing."
           />
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -236,59 +306,58 @@ export function VehiclesPage() {
                 >
                   <button
                     type="button"
-                    onClick={() => {
-                      setPreview(item);
-                      setViewMode('crop');
-                    }}
-                    className="aspect-video bg-slate-950 overflow-hidden block cursor-pointer"
-                    title="Click to inspect close-up and full frame"
+                    onClick={() => openReviewModal(item)}
+                    className="aspect-[16/9] bg-slate-950 overflow-hidden block cursor-pointer p-2 flex items-center justify-center"
+                    title="Click to inspect enhanced plate image and file fine"
                   >
                     <AuthImage
                       src={item.cropped_image_url || item.captured_image_url}
-                      alt={`${item.vehicle_type} capture #${item.id}`}
-                      className="w-full h-full object-cover hover:scale-105 transition-transform"
-                      fallbackText="No preview"
+                      alt={`Bike number plate #${item.id}`}
+                      className="max-h-full max-w-full object-contain rounded"
+                      fallbackText="No plate image"
                     />
                   </button>
                   <div className="p-3.5 flex-1 flex flex-col justify-between gap-3">
-                    <div>
+                    <div className="space-y-1.5">
                       <div className="flex items-center justify-between gap-2">
-                        <StatusBadge value={item.vehicle_type} />
-                        <span className="text-xs font-bold text-slate-800">
-                          {Number(item.confidence).toFixed(1)}%
+                        <span className="font-mono text-sm font-extrabold tracking-wider text-slate-900 bg-amber-50 border border-amber-300 rounded px-2 py-0.5 truncate">
+                          {item.plate_number || 'VERIFY PLATE'}
+                        </span>
+                        <span className="text-[11px] font-bold text-slate-500">
+                          {Number(item.confidence).toFixed(0)}%
                         </span>
                       </div>
-                      <p className="mt-2 text-xs text-slate-500">
-                        #{item.id} • {item.source_type}
+                      <div className="flex items-center justify-between gap-2">
+                        <StatusBadge value={item.fine_status || 'Pending Review'} />
+                        <span className="text-[11px] text-slate-400">{item.source_type}</span>
+                      </div>
+                      <p className="text-[11px] text-slate-500">
+                        #{item.id}
                         {item.alert_id && (
                           <span className="ml-1.5 text-red-600 font-semibold">
-                            Alert #{item.alert_id}
+                            • Alert #{item.alert_id}
                           </span>
                         )}
+                        {' '}• {item.plate_crop_source === 'plate_detector' ? 'Tight Plate' : 'Rear Crop'}
                       </p>
-                      <p className="text-[11px] text-slate-400 mt-0.5">
+                      <p className="text-[11px] text-slate-400">
                         {dt.date} • {dt.time}
                       </p>
                     </div>
                     <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
                       <button
                         type="button"
-                        onClick={() =>
-                          handleDownload(
-                            item.cropped_image_url || item.captured_image_url,
-                            item.cropped_filename || item.captured_filename || `vehicle_${item.id}.jpg`
-                          )
-                        }
+                        onClick={() => openReviewModal(item)}
                         className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
                       >
-                        <Download className="h-3.5 w-3.5" />
-                        Save
+                        <FileText className="h-3.5 w-3.5" />
+                        Review / Fine
                       </button>
                       <button
                         type="button"
                         onClick={() => setDeleteTarget(item)}
                         className="p-1.5 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 cursor-pointer"
-                        title={`Delete vehicle #${item.id}`}
+                        title={`Delete plate #${item.id}`}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -327,14 +396,16 @@ export function VehiclesPage() {
         )}
       </div>
 
-      {/* Preview Modal */}
+      {/* Review & Fine Filing Modal */}
       {preview && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-3xl overflow-hidden">
-            <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-3xl max-h-[92vh] overflow-y-auto">
+            <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between sticky top-0 bg-white z-10">
               <div className="flex items-center gap-3">
-                <h3 className="text-base font-bold text-slate-900">Vehicle Capture #{preview.id}</h3>
-                <StatusBadge value={preview.vehicle_type} />
+                <h3 className="text-base font-bold text-slate-900">
+                  Bike Plate Evidence #{preview.id}
+                </h3>
+                <StatusBadge value={preview.fine_status || 'Pending Review'} />
               </div>
               <button
                 type="button"
@@ -344,59 +415,101 @@ export function VehiclesPage() {
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <div className="p-6 space-y-4">
-              <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-1 gap-1">
-                <button
-                  type="button"
-                  onClick={() => setViewMode('crop')}
-                  className={`px-3 py-1 rounded-md text-xs font-semibold cursor-pointer ${
-                    viewMode === 'crop' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
-                  }`}
-                >
-                  Cropped Vehicle
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setViewMode('full')}
-                  className={`px-3 py-1 rounded-md text-xs font-semibold cursor-pointer ${
-                    viewMode === 'full' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
-                  }`}
-                >
-                  Full Frame (All Boxes)
-                </button>
+
+            <div className="p-6 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-1 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('crop')}
+                    className={`px-3 py-1 rounded-md text-xs font-semibold cursor-pointer ${
+                      viewMode === 'crop' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    Enhanced Number Plate
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('full')}
+                    className={`px-3 py-1 rounded-md text-xs font-semibold cursor-pointer ${
+                      viewMode === 'full' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    Evidence Frame (Helmet Boxes)
+                  </button>
+                </div>
+                <span className="text-xs text-slate-500">
+                  {preview.plate_crop_source === 'plate_detector'
+                    ? 'Source: Dedicated YOLOv8 Plate Detector + Enhanced'
+                    : 'Source: Rear Motorcycle Region Fallback'}
+                </span>
               </div>
-              <div className="rounded-xl overflow-hidden border border-slate-200 bg-slate-950 aspect-video flex items-center justify-center">
+
+              <div className="rounded-xl overflow-hidden border border-slate-200 bg-slate-950 aspect-video flex items-center justify-center p-2">
                 <AuthImage
                   src={
                     viewMode === 'crop'
                       ? preview.cropped_image_url || preview.captured_image_url
                       : preview.captured_image_url || preview.cropped_image_url
                   }
-                  alt={`Vehicle ${preview.id}`}
+                  alt={`Bike plate evidence #${preview.id}`}
                   className="max-h-full max-w-full object-contain"
                   fallbackText="No image available"
                 />
               </div>
+
+              {/* Officer Fine Filing Form */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-slate-50 border border-slate-200 rounded-xl p-4">
+                <div>
+                  <label
+                    htmlFor="plate-number-input"
+                    className="block text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1"
+                  >
+                    Bike Number Plate (OCR / Verify)
+                  </label>
+                  <input
+                    id="plate-number-input"
+                    type="text"
+                    value={editPlate}
+                    onChange={(e) => setEditPlate(e.target.value.toUpperCase())}
+                    placeholder="e.g., KA01AB1234"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm font-bold tracking-widest text-slate-900 focus:outline-none focus:ring-2 focus:ring-orange-500"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="plate-notes-input"
+                    className="block text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1"
+                  >
+                    Challan / Fine Notes
+                  </label>
+                  <input
+                    id="plate-notes-input"
+                    type="text"
+                    value={editNotes}
+                    onChange={(e) => setEditNotes(e.target.value)}
+                    placeholder="Location, rider count, challan ref..."
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-orange-500"
+                  />
+                </div>
+              </div>
             </div>
-            <div className="px-6 py-4 bg-slate-50 border-t border-slate-100 flex flex-wrap justify-between gap-3">
-              <span className="text-xs text-slate-500">
-                Confidence: <strong>{Number(preview.confidence).toFixed(1)}%</strong> • Source:{' '}
-                <strong>{preview.source_type}</strong>
-              </span>
-              <div className="flex gap-2">
+
+            <div className="px-6 py-4 bg-slate-50 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap gap-2">
                 {preview.cropped_image_url && (
                   <button
                     type="button"
                     onClick={() =>
                       handleDownload(
                         preview.cropped_image_url,
-                        preview.cropped_filename || `vehicle_crop_${preview.id}.jpg`
+                        preview.cropped_filename || `plate_${preview.id}.jpg`
                       )
                     }
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold cursor-pointer"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    Download Crop
+                    Plate Image
                   </button>
                 )}
                 {preview.captured_image_url && (
@@ -405,22 +518,41 @@ export function VehiclesPage() {
                     onClick={() =>
                       handleDownload(
                         preview.captured_image_url,
-                        preview.captured_filename || `vehicle_frame_${preview.id}.jpg`
+                        preview.captured_filename || `evidence_${preview.id}.jpg`
                       )
                     }
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-orange-500 text-white text-xs font-semibold cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold cursor-pointer"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    Download Full Frame
+                    Full Frame
                   </button>
                 )}
+              </div>
+
+              <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
-                  onClick={() => setDeleteTarget(preview)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold cursor-pointer"
+                  disabled={savingFine}
+                  onClick={() => handleSaveFine('Dismissed')}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold cursor-pointer"
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  Delete
+                  Dismiss
+                </button>
+                <button
+                  type="button"
+                  disabled={savingFine}
+                  onClick={() => handleSaveFine('Pending Review')}
+                  className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+                >
+                  Save Info
+                </button>
+                <button
+                  type="button"
+                  disabled={savingFine}
+                  onClick={() => handleSaveFine('Fine Filed')}
+                  className="px-4 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold cursor-pointer"
+                >
+                  {savingFine ? 'Saving...' : 'Mark Fine Filed'}
                 </button>
               </div>
             </div>
@@ -430,11 +562,15 @@ export function VehiclesPage() {
 
       <ConfirmModal
         open={Boolean(deleteTarget || clearModalOpen)}
-        title={clearModalOpen ? 'Delete Matching Vehicle Captures?' : `Delete Vehicle Capture #${deleteTarget?.id}?`}
+        title={
+          clearModalOpen
+            ? 'Delete Matching Plate Evidence?'
+            : `Delete Plate Evidence #${deleteTarget?.id}?`
+        }
         message={
           clearModalOpen
-            ? 'This will permanently delete all captured vehicle records matching your current filters and remove unreferenced images from disk.'
-            : 'This will permanently delete this captured vehicle record and unreferenced image files from disk.'
+            ? 'This will permanently delete all captured bike number plate records matching your current filters and remove unreferenced images from disk.'
+            : 'This will permanently delete this plate evidence record and unreferenced image files from disk.'
         }
         loading={deleting}
         onConfirm={confirmDelete}

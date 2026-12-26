@@ -4,7 +4,7 @@ import {
   BellRing,
   Camera,
   CameraOff,
-  Car,
+  CreditCard,
   Download,
   HardHat,
   Monitor,
@@ -15,6 +15,8 @@ import {
   Square,
   Trash2,
   Users,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -31,6 +33,12 @@ import { alertService } from '../services/alertService';
 import { extractApiError, formatDateTime } from '../services/api';
 import { detectionService } from '../services/detectionService';
 import { vehicleService } from '../services/vehicleService';
+import {
+  isAlertSoundEnabled,
+  playViolationBeep,
+  setAlertSoundEnabled,
+  unlockAlertAudio,
+} from '../utils/sound';
 
 function generateSessionId() {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
@@ -83,7 +91,14 @@ export function LiveCameraPage() {
   const [starting, setStarting] = useState(false);
   const [devices, setDevices] = useState([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
-  const [intervalMs, setIntervalMs] = useState(700);
+  const [intervalMs, setIntervalMs] = useState(400);
+  const [soundEnabled, setSoundEnabled] = useState(() => isAlertSoundEnabled());
+  const soundEnabledRef = useRef(soundEnabled);
+
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+    setAlertSoundEnabled(soundEnabled);
+  }, [soundEnabled]);
   const [error, setError] = useState('');
   const [violations, setViolations] = useState([]);
   const [violationsLoading, setViolationsLoading] = useState(false);
@@ -191,7 +206,7 @@ export function LiveCameraPage() {
     if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
   }, []);
 
-  const drawBoxes = useCallback((detections, vehicleDetections, videoEl) => {
+  const drawBoxes = useCallback((detections, videoEl) => {
     const canvas = overlayCanvasRef.current;
     if (!canvas || !videoEl) return;
 
@@ -207,15 +222,10 @@ export function LiveCameraPage() {
 
     const rect = getContainedVideoRect(videoEl);
 
-    const items = [
-      ...(vehicleDetections || []).map((d) => ({ det: d, color: '#3b82f6' })),
-      ...(detections || []).map((d) => ({
-        det: d,
-        color: d.label === 'Helmet' ? '#22c55e' : '#ef4444',
-      })),
-    ];
-
-    items.forEach(({ det, color }) => {
+    // Draw ONLY Helmet (Green) and No Helmet (Red) boxes — never indicate vehicles!
+    (detections || []).forEach((det) => {
+      if (det.label !== 'Helmet' && det.label !== 'No Helmet') return;
+      const color = det.label === 'Helmet' ? '#22c55e' : '#ef4444';
       const x1 = rect.x + det.nx1 * rect.width;
       const y1 = rect.y + det.ny1 * rect.height;
       const x2 = rect.x + det.nx2 * rect.width;
@@ -224,12 +234,10 @@ export function LiveCameraPage() {
       const boxH = y2 - y1;
       if (boxW <= 1 || boxH <= 1) return;
 
-      // Crisp bounding box
       ctx.strokeStyle = color;
       ctx.lineWidth = 3;
       ctx.strokeRect(x1, y1, boxW, boxH);
 
-      // Filled pill label
       const caption = `${det.label} ${(det.confidence * 100).toFixed(1)}%`;
       ctx.font = 'bold 12px Inter, system-ui, sans-serif';
       const textWidth = ctx.measureText(caption).width;
@@ -333,7 +341,10 @@ export function LiveCameraPage() {
       );
       if (!activeRef.current) return;
 
-      drawBoxes(data.detections || [], data.vehicle_detections || [], video);
+      drawBoxes(data.detections || [], video);
+      if (data.no_helmet_count > 0 && soundEnabledRef.current) {
+        playViolationBeep({ cooldownMs: 2500 });
+      }
       if (data.alert_created) {
         window.dispatchEvent(new Event('shdms:alerts-updated'));
         loadViolations();
@@ -427,6 +438,7 @@ export function LiveCameraPage() {
 
   const startCamera = async () => {
     setError('');
+    unlockAlertAudio();
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setError(
         'Webcam API is unavailable in this browser or context. Use http://localhost:5173 or HTTPS in a modern browser.'
@@ -488,6 +500,7 @@ export function LiveCameraPage() {
 
   const startScreenFeed = async () => {
     setError('');
+    unlockAlertAudio();
     if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
       setError('Screen capture is not supported in this browser.');
       return;
@@ -697,12 +710,33 @@ export function LiveCameraPage() {
               onChange={(e) => setIntervalMs(Number(e.target.value))}
               className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-orange-500"
             >
-              <option value={500}>500 ms (Faster)</option>
+              <option value={250}>250 ms (Real-time)</option>
+              <option value={400}>400 ms (Fast)</option>
               <option value={700}>700 ms (Balanced)</option>
               <option value={1000}>1000 ms (Low CPU)</option>
-              <option value={1500}>1500 ms (Minimal load)</option>
             </select>
           </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              const next = !soundEnabled;
+              setSoundEnabled(next);
+              if (next) {
+                unlockAlertAudio();
+                playViolationBeep({ force: true });
+              }
+            }}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+              soundEnabled
+                ? 'bg-orange-50 border-orange-300 text-orange-800 hover:bg-orange-100'
+                : 'bg-slate-100 border-slate-300 text-slate-600 hover:bg-slate-200'
+            }`}
+            title={soundEnabled ? 'Mute violation beep' : 'Enable violation beep & test'}
+          >
+            {soundEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+            {soundEnabled ? 'Beep On' : 'Muted'}
+          </button>
         </div>
       </div>
 
@@ -758,9 +792,6 @@ export function LiveCameraPage() {
               <span className="inline-flex items-center gap-1.5 font-medium text-red-700">
                 <span className="h-3 w-3 rounded-sm bg-red-500" /> No Helmet (Red Box)
               </span>
-              <span className="inline-flex items-center gap-1.5 font-medium text-blue-700">
-                <span className="h-3 w-3 rounded-sm bg-blue-500" /> Vehicle (Blue Box)
-              </span>
             </div>
             <span>
               Frames analyzed: {stats.frames_sent} • Inference: {stats.processing_ms} ms
@@ -791,10 +822,10 @@ export function LiveCameraPage() {
             accent="red"
           />
           <StatCard
-            title="Vehicles In Frame"
-            value={stats.vehicle_count}
-            subtitle={`${stats.vehicles_captured} vehicle image(s) captured this session`}
-            icon={Car}
+            title="Plates Captured"
+            value={stats.vehicles_captured}
+            subtitle="Saved for fine filing"
+            icon={CreditCard}
             accent="navy"
           />
           <StatCard
@@ -948,17 +979,17 @@ export function LiveCameraPage() {
         )}
       </div>
 
-      {/* Captured Vehicles List (Live Camera) */}
+      {/* Captured Bike Number Plates (Live Camera) */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-              <Car className="h-4 w-4 text-blue-600" />
-              Captured Vehicles (Live Camera)
+              <CreditCard className="h-4 w-4 text-orange-500" />
+              Captured Bike Number Plates (Fine Filing)
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Cropped vehicle close-up images (Motorcycle, Car, Truck, Bus, Bicycle) saved
-              automatically alongside helmet monitoring.
+              Bikes are not boxed on the feed. When a bike or no-helmet violation is detected, the
+              number plate is isolated, enhanced, read via OCR, and stored here for fine filing.
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -975,43 +1006,44 @@ export function LiveCameraPage() {
               to="/vehicles"
               className="inline-flex items-center gap-1 text-xs font-semibold text-orange-600 hover:text-orange-700 px-2"
             >
-              Full Gallery <ArrowRight className="h-3.5 w-3.5" />
+              File Fines <ArrowRight className="h-3.5 w-3.5" />
             </Link>
           </div>
         </div>
         {vehicleCaptures.length === 0 ? (
           <EmptyState
-            icon={Car}
-            title="No live vehicle images captured yet"
-            description="When a motorcycle, car, truck, bus, or bicycle enters the frame, it gets a blue box and its cropped image is stored here."
+            icon={CreditCard}
+            title="No bike number plates captured yet"
+            description="Start the camera. Any bike plate detected during monitoring or a no-helmet violation is cropped cleanly, enhanced, and stored here."
           />
         ) : (
           <div className="p-4 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
             {vehicleCaptures.map((vc) => {
               const dt = formatDateTime(vc.created_at);
               return (
-                <div
+                <Link
                   key={vc.id}
-                  className="rounded-lg border border-slate-200 overflow-hidden bg-slate-50 flex flex-col"
+                  to="/vehicles"
+                  className="rounded-lg border border-slate-200 overflow-hidden bg-slate-50 hover:border-orange-400 transition-colors flex flex-col"
                 >
-                  <div className="aspect-video bg-slate-950 overflow-hidden">
+                  <div className="aspect-video bg-slate-950 overflow-hidden p-1 flex items-center justify-center">
                     <AuthImage
                       src={vc.cropped_image_url || vc.captured_image_url}
-                      alt={`${vc.vehicle_type} #${vc.id}`}
-                      className="w-full h-full object-cover"
+                      alt={`Plate #${vc.id}`}
+                      className="max-h-full max-w-full object-contain"
                       fallbackText="N/A"
                     />
                   </div>
                   <div className="p-2 text-[11px] flex flex-col gap-1">
-                    <div className="flex items-center justify-between gap-1">
-                      <StatusBadge value={vc.vehicle_type} />
-                      <span className="font-bold text-slate-700">
-                        {Number(vc.confidence).toFixed(0)}%
-                      </span>
+                    <span className="font-mono font-bold text-slate-900 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5 truncate text-center">
+                      {vc.plate_number || 'VERIFY PLATE'}
+                    </span>
+                    <div className="flex items-center justify-between gap-1 text-slate-400">
+                      <span className="truncate">{vc.fine_status || 'Pending Review'}</span>
+                      <span>{dt.time}</span>
                     </div>
-                    <span className="text-slate-400 truncate">{dt.time}</span>
                   </div>
-                </div>
+                </Link>
               );
             })}
           </div>
