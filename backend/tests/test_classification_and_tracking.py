@@ -387,3 +387,51 @@ def test_evaluate_model_counts_uncertain_separately_from_safe():
     assert res["per_class"][LABEL_NO_HELMET]["tp"] == 0
     assert res["critical_no_helmet_predicted_as_helmet"] == 0
     assert res["confusion_matrix"][LABEL_NO_HELMET][LABEL_UNCERTAIN] == 1
+
+
+def test_bytetrack_stage3_reassociates_shifted_worker_without_id_jump():
+    tracker = ByteTrackLite(min_observations=2, iou_threshold=0.30)
+    # Frame 0: worker at x=100..200
+    o0 = tracker.update(
+        [RawDetection(label=LABEL_NO_HELMET, raw_class="No Helmet", confidence=0.90, x1=100, y1=50, x2=200, y2=170)],
+        0,
+        timestamp=0.0,
+    )
+    tid = o0[0].track_id
+    # Frame 1: worker shifts rapidly right (low IoU ~0.16 with frame 0, still within 0.75 * max(w,h))
+    o1 = tracker.update(
+        [RawDetection(label=LABEL_NO_HELMET, raw_class="No Helmet", confidence=0.90, x1=170, y1=50, x2=270, y2=170)],
+        1,
+        timestamp=1.0,
+    )
+    assert len(o1) == 1
+    assert o1[0].track_id == tid
+    assert len(tracker.all_tracks) == 1
+
+
+def test_live_db_error_returns_clean_503_not_opaque_500(test_env, auth_headers, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+    from app.services import detection_service
+
+    client = test_env["client"]
+    frame_bytes = _make_jpeg_bytes()
+    _mock_ready_model(
+        monkeypatch,
+        lambda _frame: [RawDetection(label=LABEL_HELMET, raw_class="Helmet", confidence=0.90, x1=20, y1=20, x2=120, y2=140)],
+    )
+
+    def _boom(*_args, **_kwargs):
+        raise OperationalError("INSERT INTO detection_records", {}, Exception("missing column uncertain_count"))
+
+    monkeypatch.setattr(detection_service, "_record_detection_events", _boom)
+
+    resp = client.post(
+        "/api/detection/live",
+        headers=auth_headers,
+        files={"file": ("f.jpg", io.BytesIO(frame_bytes), "image/jpeg")},
+        data={"session_id": "db-err-cam"},
+    )
+    assert resp.status_code == 503
+    assert resp.json()["detail"]["code"] == "DATABASE_WRITE_FAILED"
+    assert "alembic upgrade head" in resp.json()["detail"]["message"]
+

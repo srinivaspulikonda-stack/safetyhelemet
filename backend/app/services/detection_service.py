@@ -19,6 +19,7 @@ import cv2
 from fastapi import HTTPException, UploadFile, status
 import numpy as np
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 from starlette.concurrency import run_in_threadpool
 
@@ -919,82 +920,96 @@ async def process_live_frame(
     saved_proc_rel: Optional[str] = None
     saved_plates = []
 
-    if should_save_record:
-        saved_proc_rel = await run_in_threadpool(_save_annotated_snapshot, frame, tracked_dets, "live_det")
+    try:
+        if should_save_record:
+            saved_proc_rel = await run_in_threadpool(_save_annotated_snapshot, frame, tracked_dets, "live_det")
 
-        record = DetectionRecord(
-            detection_type=DetectionType.LIVE_CAMERA.value,
-            total_workers=total_workers,
-            helmet_count=helmet_count,
-            no_helmet_count=no_helmet_count,
-            uncertain_count=uncertain_count,
-            compliance_percentage=compliance,
-            violation_status=violation_status,
-            original_file_path=None,
-            processed_file_path=saved_proc_rel,
-        )
-        db.add(record)
-        db.flush()
-        saved_record_id = record.id
-        saved_proc_url = db_path_to_api_url(saved_proc_rel)
-
-        if should_create_alert:
-            created_alert = create_safety_alert(
-                db,
-                detection_id=record.id,
-                captured_image_path=saved_proc_rel,
-                alert_message=ALERT_MESSAGE,
+            record = DetectionRecord(
+                detection_type=DetectionType.LIVE_CAMERA.value,
+                total_workers=total_workers,
+                helmet_count=helmet_count,
+                no_helmet_count=no_helmet_count,
+                uncertain_count=uncertain_count,
+                compliance_percentage=compliance,
+                violation_status=violation_status,
+                original_file_path=None,
+                processed_file_path=saved_proc_rel,
             )
+            db.add(record)
+            db.flush()
+            saved_record_id = record.id
+            saved_proc_url = db_path_to_api_url(saved_proc_rel)
 
-        _record_detection_events(
-            db,
-            detection_id=record.id,
-            detections=tracked_dets,
-            alert_id=created_alert.id if created_alert else None,
-            camera_id=clean_camera,
-        )
-
-    should_scan_plates = settings.enable_plate_features and (
-        should_create_alert
-        or (
-            has_confirmed_violation
-            and vehicle_cooldown_tracker.should_capture(
-                session_key,
-                cooldown_seconds=settings.vehicle_capture_cooldown_seconds,
-                force=False,
-            )
-        )
-    )
-    if should_scan_plates:
-        if should_create_alert:
-            vehicle_cooldown_tracker.should_capture(
-                session_key,
-                cooldown_seconds=settings.vehicle_capture_cooldown_seconds,
-                force=True,
-            )
-        plate_evidences = await run_in_threadpool(_run_live_plate_scan, frame, has_confirmed_violation)
-        if plate_evidences:
-            veh_full_rel = saved_proc_rel
-            if veh_full_rel is None:
-                veh_full_rel = await run_in_threadpool(_save_annotated_snapshot, frame, tracked_dets, "live_ev")
-            for ev in plate_evidences:
-                saved_plates.append(
-                    save_plate_evidence(
-                        db,
-                        evidence=ev,
-                        source_type=DetectionType.LIVE_CAMERA.value,
-                        full_frame_rel_path=veh_full_rel,
-                        detection_id=saved_record_id,
-                        alert_id=created_alert.id if created_alert else None,
-                    )
+            if should_create_alert:
+                created_alert = create_safety_alert(
+                    db,
+                    detection_id=record.id,
+                    captured_image_path=saved_proc_rel,
+                    alert_message=ALERT_MESSAGE,
                 )
 
-    if should_save_record or saved_plates:
-        db.commit()
-        if created_alert is not None:
-            db.refresh(created_alert)
-        for vc in saved_plates:
-            db.refresh(vc)
+            _record_detection_events(
+                db,
+                detection_id=record.id,
+                detections=tracked_dets,
+                alert_id=created_alert.id if created_alert else None,
+                camera_id=clean_camera,
+            )
+
+        should_scan_plates = settings.enable_plate_features and (
+            should_create_alert
+            or (
+                has_confirmed_violation
+                and vehicle_cooldown_tracker.should_capture(
+                    session_key,
+                    cooldown_seconds=settings.vehicle_capture_cooldown_seconds,
+                    force=False,
+                )
+            )
+        )
+        if should_scan_plates:
+            if should_create_alert:
+                vehicle_cooldown_tracker.should_capture(
+                    session_key,
+                    cooldown_seconds=settings.vehicle_capture_cooldown_seconds,
+                    force=True,
+                )
+            plate_evidences = await run_in_threadpool(_run_live_plate_scan, frame, has_confirmed_violation)
+            if plate_evidences:
+                veh_full_rel = saved_proc_rel
+                if veh_full_rel is None:
+                    veh_full_rel = await run_in_threadpool(_save_annotated_snapshot, frame, tracked_dets, "live_ev")
+                for ev in plate_evidences:
+                    saved_plates.append(
+                        save_plate_evidence(
+                            db,
+                            evidence=ev,
+                            source_type=DetectionType.LIVE_CAMERA.value,
+                            full_frame_rel_path=veh_full_rel,
+                            detection_id=saved_record_id,
+                            alert_id=created_alert.id if created_alert else None,
+                        )
+                    )
+
+        if should_save_record or saved_plates:
+            db.commit()
+            if created_alert is not None:
+                db.refresh(created_alert)
+            for vc in saved_plates:
+                db.refresh(vc)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database error while saving live detection event for session %s", clean_session)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "DATABASE_WRITE_FAILED",
+                "message": (
+                    "Could not save detection record to the database. Verify that Alembic "
+                    "migration 'alembic upgrade head' has been applied and the database is reachable."
+                ),
+            },
+        ) from exc
 
     processing_ms = round((time.perf_counter() - started) * 1000.0, 2)
     return LiveDetectionResponse(

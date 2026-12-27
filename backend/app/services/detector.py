@@ -517,6 +517,11 @@ def draw_detections(
         cv2.rectangle(annotated, (x1, y1), (x2, y2), color, thickness)
 
         caption = f"{det.label} {det.confidence * 100:.1f}%"
+        if det.label == LABEL_UNCERTAIN:
+            if det.conflict:
+                caption = f"Uncertain (conflict) {det.confidence * 100:.1f}%"
+            elif det.track_state == "tentative":
+                caption = f"Uncertain (confirming) {det.confidence * 100:.1f}%"
         if det.track_id is not None:
             caption = f"#{det.track_id} {caption}"
 
@@ -982,6 +987,47 @@ class ByteTrackLite:
             max(0.20, self.iou_threshold - 0.05),
         )
 
+        # Stage 3: proximity re-association for recently lost tracks over low-FPS streams
+        # Prevents track-ID jumps (#7 <-> #6) when a single worker shifts quickly between frames
+        # without merging distinct side-by-side workers.
+        s3_matches: List[Tuple[int, int]] = []
+        if still_unmatched_tracks and unmatched_high:
+            prox_pairs: List[Tuple[float, int, int]] = []
+            for tid in still_unmatched_tracks:
+                st = self._active[tid]
+                if (frame_idx - st.last_seen_frame) > 4:
+                    continue
+                px1, py1, px2, py2 = predicted_boxes[tid]
+                pw = max(1.0, px2 - px1)
+                ph = max(1.0, py2 - py1)
+                pcx, pcy = (px1 + px2) * 0.5, (py1 + py2) * 0.5
+                p_area = pw * ph
+                max_dist = 0.75 * max(pw, ph)
+                for di in unmatched_high:
+                    det = detections[di]
+                    dw = max(1.0, det.x2 - det.x1)
+                    dh = max(1.0, det.y2 - det.y1)
+                    dcx, dcy = (det.x1 + det.x2) * 0.5, (det.y1 + det.y2) * 0.5
+                    d_area = dw * dh
+                    area_ratio = max(p_area / d_area, d_area / p_area)
+                    if area_ratio > 2.5:
+                        continue
+                    dist = float(np.hypot(dcx - pcx, dcy - pcy))
+                    iou_val = compute_iou(predicted_boxes[tid], (det.x1, det.y1, det.x2, det.y2))
+                    if iou_val >= 0.12 or dist <= max_dist:
+                        prox_pairs.append((dist - iou_val * max_dist, tid, di))
+            prox_pairs.sort(key=lambda item: item[0])
+            used_t: set[int] = set()
+            used_d: set[int] = set()
+            for _cost, tid, di in prox_pairs:
+                if tid in used_t or di in used_d:
+                    continue
+                used_t.add(tid)
+                used_d.add(di)
+                s3_matches.append((tid, di))
+            still_unmatched_tracks = [tid for tid in still_unmatched_tracks if tid not in used_t]
+            unmatched_high = [di for di in unmatched_high if di not in used_d]
+
         output: List[RawDetection] = []
 
         def _apply_match(tid: int, det_idx: int, *, is_low_stage: bool) -> None:
@@ -1023,6 +1069,9 @@ class ByteTrackLite:
         for tid, di in s2_matches:
             _apply_match(tid, di, is_low_stage=True)
 
+        for tid, di in s3_matches:
+            _apply_match(tid, di, is_low_stage=False)
+
         # Mark unmatched tracks as lost (keep briefly for occlusion recovery, do not emit stale box)
         for tid in still_unmatched_tracks:
             st = self._active[tid]
@@ -1037,11 +1086,11 @@ class ByteTrackLite:
         for di in new_candidates:
             det = detections[di]
             det_box = (det.x1, det.y1, det.x2, det.y2)
-            # Duplicate prevention: do not spawn a new track overlapping an active matched track
+            # Duplicate prevention: do not spawn overlapping tracks on active or just-lost tracks
             if any(
-                compute_iou(det_box, st.box) >= 0.50
+                compute_iou(det_box, st.box) >= (0.50 if st.last_seen_frame == frame_idx else 0.35)
                 for st in self._active.values()
-                if st.last_seen_frame == frame_idx
+                if (frame_idx - st.last_seen_frame) <= 2
             ):
                 continue
             state = self._new_state(det, frame_idx, now_ts)

@@ -264,7 +264,15 @@ export function LiveCameraPage() {
       ctx.strokeRect(x1, y1, boxW, boxH);
 
       const idPrefix = det.track_id != null ? `#${det.track_id} ` : '';
-      const caption = `${idPrefix}${det.label} ${(det.confidence * 100).toFixed(1)}%`;
+      let labelText = `${det.label} ${(det.confidence * 100).toFixed(1)}%`;
+      if (det.label === 'Uncertain') {
+        if (det.conflict) {
+          labelText = `Uncertain (conflict) ${(det.confidence * 100).toFixed(1)}%`;
+        } else if (det.track_state === 'tentative') {
+          labelText = 'Uncertain (confirming...)';
+        }
+      }
+      const caption = `${idPrefix}${labelText}`;
       ctx.font = 'bold 12px Inter, system-ui, sans-serif';
       const textWidth = ctx.measureText(caption).width;
       const pillW = textWidth + 12;
@@ -345,7 +353,8 @@ export function LiveCameraPage() {
       return;
     }
 
-    const maxWidth = 960;
+    // Match default YOLO input size (640px) to cut HTTPS upload latency over internet
+    const maxWidth = 640;
     const scale = video.videoWidth > maxWidth ? maxWidth / video.videoWidth : 1;
     captureCanvas.width = Math.round(video.videoWidth * scale);
     captureCanvas.height = Math.round(video.videoHeight * scale);
@@ -357,7 +366,7 @@ export function LiveCameraPage() {
     ctx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
 
     const blob = await new Promise((resolve) =>
-      captureCanvas.toBlob(resolve, 'image/jpeg', 0.78)
+      captureCanvas.toBlob(resolve, 'image/jpeg', 0.72)
     );
     if (!blob || !activeRef.current) {
       scheduleNextFrame(intervalMs);
@@ -930,7 +939,11 @@ export function LiveCameraPage() {
                       </td>
                       <td className="py-1.5 pr-3 text-slate-500">{det.vote_count ?? 1}</td>
                       <td className="py-1.5 text-slate-500 capitalize">
-                        {det.conflict ? 'conflict' : det.track_state || 'active'}
+                        {det.conflict
+                          ? 'conflict'
+                          : det.track_state === 'tentative'
+                            ? 'confirming'
+                            : det.track_state || 'active'}
                       </td>
                     </tr>
                   ))}
@@ -940,7 +953,7 @@ export function LiveCameraPage() {
           )}
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-1 gap-4 content-start">
+        <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-2 gap-3 content-start">
           <StatCard
             title="Workers In Frame"
             value={stats.total_workers}
