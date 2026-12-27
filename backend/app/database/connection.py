@@ -41,8 +41,8 @@ def _build_engine() -> Engine:
     elif url.startswith("postgresql"):
         # Supabase session/transaction pooler best practices
         engine_kwargs["pool_recycle"] = 300
-        engine_kwargs["pool_size"] = 5
-        engine_kwargs["max_overflow"] = 10
+        engine_kwargs["pool_size"] = 3
+        engine_kwargs["max_overflow"] = 2
         if ":6543/" in url:
             # Transaction pooler (PgBouncer) requires disabling server-side prepared statements
             engine_kwargs["connect_args"] = {"prepare_threshold": None}
